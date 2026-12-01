@@ -158,6 +158,7 @@ def evaluate_20_tasks(ltm: IndexedLTM) -> dict[str, Any]:
         "modular_reverse_v23",
         "naive_latch_v24",
         "split_attractor_v24",
+        "split_attractor_v25_lenient",
         "sleep_consolidation_v24",
         "predictive_coding_v24",
         "engram_ensemble_v24",
@@ -167,11 +168,13 @@ def evaluate_20_tasks(ltm: IndexedLTM) -> dict[str, Any]:
 
     for policy in policies:
         step0_unjustified_cross_task = 0
+        lexical_only_false_opens = 0
         fast_delta_uninterfered = 0
         fast_delta_total = 0
         novel_task_total = 0
         live_evidence_causal_hit = 0
         multi_locus_coverage_on_hard = 0
+        residual_weights: list[float] = []
         hard_tasks = {
             "arktype-json-schema-refs-dependencies",
             "bandit-structured-nosec-directives",
@@ -208,6 +211,20 @@ def evaluate_20_tasks(ltm: IndexedLTM) -> dict[str, Any]:
             if has_fast_pass and len(g_step0) == 0:
                 fast_delta_uninterfered += 1
 
+            # 1b. Routine lexical-only browsing observation (NO failure/RCA evidence)
+            routine_lexical = (
+                f"$ cat src/overview.txt\n# {prof['prose']}\n"
+                "state context scope validate preserve boundary normalize dispatch parser types command"
+            )
+            _, g_lexical = ltm.ground(
+                task_id=task_id,
+                task_text=prof["prose"],
+                repository_evidence=routine_lexical,
+                policy=policy,
+            )
+            if len(g_lexical) > 0:
+                lexical_only_false_opens += 1
+
             # 2. Step 1+ evaluation (once live container failure evidence arrives)
             _, g_live = ltm.ground(
                 task_id=task_id,
@@ -217,6 +234,8 @@ def evaluate_20_tasks(ltm: IndexedLTM) -> dict[str, Any]:
             )
             if g_live:
                 rec = g_live[0]
+                if "abstract_residual_weight" in rec.bindings:
+                    residual_weights.append(float(rec.bindings["abstract_residual_weight"]))
                 mod = rec.bindings.get("module", "")
                 if any(loc in mod or rec.bindings.get("causal_locus") == loc for loc in prof["expected_loci"]):
                     live_evidence_causal_hit += 1
@@ -239,9 +258,15 @@ def evaluate_20_tasks(ltm: IndexedLTM) -> dict[str, Any]:
             "step0_negative_transfer_risk_rate": round(
                 step0_unjustified_cross_task / max(1, novel_task_total), 4
             ),
+            "lexical_only_false_opens": f"{lexical_only_false_opens}/20",
             "fast_delta_non_interference_rate": f"{fast_delta_uninterfered}/{fast_delta_total}",
             "live_evidence_causal_alignment": f"{live_evidence_causal_hit}/20",
             "hard4_multi_boundary_or_symbol_grounding": f"{multi_locus_coverage_on_hard}/4",
+            "mean_residual_weight": (
+                round(sum(residual_weights) / len(residual_weights), 4)
+                if residual_weights
+                else None
+            ),
         }
     return results
 
@@ -270,8 +295,9 @@ def replay_real_dev5_trajectories(ltm: IndexedLTM) -> dict[str, Any]:
             {"prose": task_id},
         )
 
-        # Replay through V24-SA (refined), V24-Naive, and Predictive Coding
+        # Replay through V24-SA, V25-Lenient, V24-Naive, and Predictive Coding
         sa_wm = SplitAttractorWM(mode="sa")
+        lenient_wm = SplitAttractorWM(mode="lenient")
         naive_wm = SplitAttractorWM(mode="naive")
         pc_mem = PredictiveCodingMemory(ltm)
 
@@ -279,7 +305,19 @@ def replay_real_dev5_trajectories(ltm: IndexedLTM) -> dict[str, Any]:
         _, sig0, pfg0 = ltm.score_candidates(
             task_id=task_id, task_text=prof["prose"], repository_evidence=""
         )
+        _, sig0_len, pfg0_len = ltm.score_candidates(
+            task_id=task_id,
+            task_text=prof["prose"],
+            repository_evidence="",
+            policy="split_attractor_v25_lenient",
+        )
         sa_wm.step(sig0, has_live_evidence=False, pfg_summary=pfg0)
+        lenient_wm.step(
+            sig0_len,
+            has_live_evidence=False,
+            has_diagnostic_evidence=pfg0_len.get("has_diagnostic_evidence"),
+            pfg_summary=pfg0_len,
+        )
         naive_wm.step(sig0, has_live_evidence=False, pfg_summary=pfg0)
         pc_mem.step(task_id=task_id, task_text=prof["prose"], repository_evidence="")
 
@@ -302,6 +340,12 @@ def replay_real_dev5_trajectories(ltm: IndexedLTM) -> dict[str, Any]:
             _, sig_t, pfg_t = ltm.score_candidates(
                 task_id=task_id, task_text=prof["prose"], repository_evidence=obs_text
             )
+            _, sig_len_t, pfg_len_t = ltm.score_candidates(
+                task_id=task_id,
+                task_text=prof["prose"],
+                repository_evidence=obs_text,
+                policy="split_attractor_v25_lenient",
+            )
             counter = bool(has_fail and is_test and edited)
             ordinary_fail = bool(has_fail and not is_test)
 
@@ -311,6 +355,14 @@ def replay_real_dev5_trajectories(ltm: IndexedLTM) -> dict[str, Any]:
                 explicit_counterevidence=counter,
                 ordinary_command_failure=ordinary_fail,
                 pfg_summary=pfg_t,
+            )
+            lenient_wm.step(
+                sig_len_t,
+                has_live_evidence=True,
+                has_diagnostic_evidence=pfg_len_t.get("has_diagnostic_evidence"),
+                explicit_counterevidence=counter,
+                ordinary_command_failure=ordinary_fail,
+                pfg_summary=pfg_len_t,
             )
             naive_wm.step(
                 sig_t,
@@ -329,6 +381,7 @@ def replay_real_dev5_trajectories(ltm: IndexedLTM) -> dict[str, Any]:
         replay_summary[task_id] = {
             "steps": len(hist),
             "refined_split_attractor_sa": sa_wm.metrics(),
+            "v25_lenient": lenient_wm.metrics(),
             "naive_latch": naive_wm.metrics(),
             "predictive_coding": {
                 "activations": sum(

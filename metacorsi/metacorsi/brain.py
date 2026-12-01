@@ -70,7 +70,12 @@ class MetaCoRSIBrain:
             )
         self.last_groundings: tuple[GroundingRecord, ...] = ()
         self.ltm_policy = os.environ.get("METACORSI_LTM_POLICY", "full_v1")
-        sa_mode = "naive" if self.ltm_policy == "naive_latch_v24" else "sa"
+        if self.ltm_policy == "naive_latch_v24":
+            sa_mode = "naive"
+        elif self.ltm_policy == "split_attractor_v25_lenient":
+            sa_mode = "lenient"
+        else:
+            sa_mode = "sa"
         self.split_attractor = SplitAttractorWM(mode=sa_mode)
         self.predictive_coding = PredictiveCodingMemory(self.indexed_ltm)
         self.working_memory: WorkingMemory | None = None
@@ -127,6 +132,7 @@ class MetaCoRSIBrain:
         step_result = self.split_attractor.step(
             signals,
             has_live_evidence=live_flag,
+            has_diagnostic_evidence=pfg_summary.get("has_diagnostic_evidence"),
             explicit_counterevidence=explicit_counterevidence,
             stagnation_steps=stagnation_steps,
             ordinary_command_failure=ordinary_command_failure,

@@ -6,7 +6,7 @@ from typing import Any, Literal
 from .indexed_ltm import GroundingRecord
 
 
-SplitAttractorMode = Literal["sa", "naive"]
+SplitAttractorMode = Literal["sa", "naive", "lenient"]
 
 
 def _clip01(value: float) -> float:
@@ -104,6 +104,9 @@ class SplitAttractorWM:
     Modes:
     - "sa" (V24-SA): bidirectional feedback (w1 > 0) and slow recurrent integration (0 < alpha < 1).
     - "naive" (V24-Naive): w1 = 0, alpha = 1.0 (no recurrent feedback from hDeltaK to PFG).
+    - "lenient" (V25-Lenient): bidirectional coupling like "sa", plus diagnostic-evidence gating
+      (lexical overlap alone does not open the gate) and condition-matched pre-filtering before
+      Top-1 selection so high-score unmatched noise cannot shadow a valid matched candidate.
     """
 
     def __init__(
@@ -119,12 +122,12 @@ class SplitAttractorWM:
         refractory_decay: float = 0.60,
         stagnation_threshold: int = 2,
     ) -> None:
-        if mode not in {"sa", "naive"}:
+        if mode not in {"sa", "naive", "lenient"}:
             raise ValueError(f"unsupported SplitAttractorWM mode: {mode}")
         self.mode: SplitAttractorMode = mode
-        self.w1 = float(w1) if mode == "sa" else 0.0
+        self.w1 = float(w1) if mode in {"sa", "lenient"} else 0.0
         self.w2 = float(w2)
-        self.alpha = float(alpha) if mode == "sa" else 1.0
+        self.alpha = float(alpha) if mode in {"sa", "lenient"} else 1.0
         self.open_threshold = float(open_threshold)
         self.maintain_threshold = float(maintain_threshold)
         self.refractory_penalty = float(refractory_penalty)
@@ -169,6 +172,7 @@ class SplitAttractorWM:
         candidates: tuple[CandidateSignal, ...],
         *,
         has_live_evidence: bool = False,
+        has_diagnostic_evidence: bool | None = None,
         explicit_counterevidence: bool = False,
         stagnation_steps: int = 0,
         ordinary_command_failure: bool = False,
@@ -179,6 +183,14 @@ class SplitAttractorWM:
         step_idx = self.step_count
         prev_abstract_id = self.active_abstract_id
         prev_gate = self.gate
+        summary_payload = dict(pfg_summary or {})
+        if has_diagnostic_evidence is None:
+            diagnostic_evidence = bool(
+                summary_payload.get("has_diagnostic_evidence", has_live_evidence)
+            )
+        else:
+            diagnostic_evidence = bool(has_diagnostic_evidence)
+        summary_payload.setdefault("has_diagnostic_evidence", diagnostic_evidence)
 
         # Decay short-term refractory penalties from earlier retractions.
         self._decay_refractory()
@@ -254,7 +266,7 @@ class SplitAttractorWM:
                 active_grounding=None,
                 transition="reinhibitory_erase",
                 reason=erase_reason,
-                pfg_summary=dict(pfg_summary or {}),
+                pfg_summary=summary_payload,
             )
             self.history.append(result)
             return result
@@ -298,13 +310,13 @@ class SplitAttractorWM:
                 active_grounding=None,
                 transition="stay_tracking",
                 reason="no candidate abstractions available",
-                pfg_summary=dict(pfg_summary or {}),
+                pfg_summary=summary_payload,
             )
             self.history.append(result)
             return result
 
         # Rank candidates by PFG activation p_i(t), breaking ties by condition_matched & raw u_i(t)
-        winner_id = max(
+        raw_winner_id = max(
             by_id,
             key=lambda aid: (
                 round(p_scores.get(aid, 0.0), 6),
@@ -313,6 +325,32 @@ class SplitAttractorWM:
                 aid,
             ),
         )
+        matched_ids = [aid for aid in by_id if by_id[aid].condition_matched]
+        summary_payload["matched_candidate_count"] = len(matched_ids)
+        summary_payload["noise_top1_filtered"] = False
+
+        if self.mode == "lenient":
+            # V25-Lenient: filter to condition-matched candidates BEFORE picking Top-1
+            # so high-score unmatched noise cannot hog Top-1 and block a matched schema.
+            if matched_ids:
+                winner_id = max(
+                    matched_ids,
+                    key=lambda aid: (
+                        round(p_scores.get(aid, 0.0), 6),
+                        round(u_scores.get(aid, 0.0), 6),
+                        aid,
+                    ),
+                )
+                if raw_winner_id != winner_id and not by_id[raw_winner_id].condition_matched:
+                    summary_payload["noise_top1_filtered"] = True
+                    summary_payload["filtered_noise_id"] = raw_winner_id
+                    summary_payload["filtered_noise_p"] = round(
+                        p_scores.get(raw_winner_id, 0.0), 4
+                    )
+            else:
+                winner_id = raw_winner_id
+        else:
+            winner_id = raw_winner_id
         winner_sig = by_id[winner_id]
         winner_p = p_scores.get(winner_id, 0.0)
 
@@ -324,8 +362,11 @@ class SplitAttractorWM:
 
         if prev_gate == 0:
             # Gate is closed: require live evidence + condition match + threshold
+            # In V25-Lenient, lexical overlap without diagnostic/failure evidence cannot open.
+            diagnostic_gate_ok = diagnostic_evidence if self.mode == "lenient" else True
             if (
                 has_live_evidence
+                and diagnostic_gate_ok
                 and winner_sig.condition_matched
                 and winner_p >= self.open_threshold
             ):
@@ -334,9 +375,15 @@ class SplitAttractorWM:
                 self.active_abstract_id = winner_id
                 self.active_grounding = winner_sig.grounding
                 transition = "disinhibitory_write"
+                noise_note = (
+                    f"; filtered_noise={summary_payload['filtered_noise_id']}"
+                    f"(p={summary_payload['filtered_noise_p']:.3f})"
+                    if summary_payload.get("noise_top1_filtered")
+                    else ""
+                )
                 reason = (
                     f"disinhibition triggered: {winner_id} matched conditions "
-                    f"(cues={list(winner_sig.matched_cues)}, p={winner_p:.3f} >= {self.open_threshold:.3f})"
+                    f"(cues={list(winner_sig.matched_cues)}, p={winner_p:.3f} >= {self.open_threshold:.3f}{noise_note})"
                 )
             else:
                 self.gate = 0
@@ -346,6 +393,11 @@ class SplitAttractorWM:
                 transition = "stay_tracking"
                 if not has_live_evidence:
                     reason = "gate closed: awaiting live repository/RCA evidence (Step 0 inhibition)"
+                elif not diagnostic_gate_ok:
+                    reason = (
+                        "gate closed: lexical overlap without diagnostic/failure evidence "
+                        "does not open lenient gate"
+                    )
                 elif not winner_sig.condition_matched:
                     reason = (
                         f"gate closed: top candidate {winner_id} (p={winner_p:.3f}) "
@@ -360,7 +412,7 @@ class SplitAttractorWM:
             # Gate was already open (prev_gate == 1) and no explicit erase triggered.
             latched_id = prev_abstract_id or winner_id
             latched_p = p_scores.get(latched_id, 0.0)
-            if self.mode == "sa" and latched_p >= self.maintain_threshold and latched_id in by_id:
+            if self.mode in {"sa", "lenient"} and latched_p >= self.maintain_threshold and latched_id in by_id:
                 # In a true Split Attractor (V24-SA), the closed PFG-hDeltaK recurrent
                 # loop and fast lateral inhibition lock the active bump in place until
                 # re-inhibition (counterevidence or stagnation) breaks the loop.
@@ -457,7 +509,7 @@ class SplitAttractorWM:
             active_grounding=self.active_grounding,
             transition=transition,
             reason=reason,
-            pfg_summary=dict(pfg_summary or {}),
+            pfg_summary=summary_payload,
         )
         self.history.append(result)
         return result
@@ -471,6 +523,9 @@ class SplitAttractorWM:
         )
         tracking_steps = sum(1 for item in self.history if item.gate == 0)
         latched_steps = sum(1 for item in self.history if item.gate == 1)
+        noise_top1_filtered_steps = sum(
+            1 for item in self.history if item.pfg_summary.get("noise_top1_filtered")
+        )
         return {
             "mode": self.mode,
             "total_steps": len(self.history),
@@ -485,4 +540,5 @@ class SplitAttractorWM:
             ),
             "tracking_steps": tracking_steps,
             "latched_steps": latched_steps,
+            "noise_top1_filtered_steps": noise_top1_filtered_steps,
         }

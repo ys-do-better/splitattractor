@@ -58,6 +58,7 @@ _MEMORY_STRATEGIES = {
     "hippocampal_index",
     "event_segmentation",
     "split_attractor",
+    "split_attractor_lenient",
     "sleep_consolidation",
     "predictive_coding",
     "engram_ensemble",
@@ -70,6 +71,32 @@ _V24_POLICIES = {
     "predictive_coding_v24",
     "engram_ensemble_v24",
 }
+
+_V25_POLICIES = {
+    "split_attractor_v25_lenient",
+}
+
+_V24_V25_POLICIES = _V24_POLICIES | _V25_POLICIES
+
+_DIAGNOSTIC_FAILURE_TRACE = re.compile(
+    r"(?:METACORSI_CONFIRMED_FAILURE_EVIDENCE|METACORSI RCA|RCA FOCUSED GATE BLOCKED|"
+    r"(?:^|\n)\s*(?:Traceback \(most recent call last\):|AssertionError\b|TypeError:|"
+    r"ValueError:|KeyError:|AttributeError:|RuntimeError:|FAILED\b|FAIL:|--- FAIL:|"
+    r"E\s+assert\b|panic:|error\[E\d+\]:))",
+    re.M,
+)
+
+_V25_LENIENT_GENERIC_STOP_TAGS = {
+    "command", "commands", "types", "type", "value", "values", "error", "errors",
+    "result", "results", "return", "data", "item", "items", "name", "names",
+    "list", "dict", "object", "string", "option", "options", "config", "default",
+    "function", "method", "class", "module", "import", "output", "input",
+}
+
+
+def _has_diagnostic_failure_evidence(text: str) -> bool:
+    """Return True only when live output carries concrete failure/RCA diagnostic evidence."""
+    return bool(text and _DIAGNOSTIC_FAILURE_TRACE.search(text))
 
 
 def _extract_live_symbols(evidence: str, limit: int = 6) -> tuple[str, ...]:
@@ -138,7 +165,7 @@ def _strategy_score(strategy: str, *, capability: float, causal: float,
     elif strategy == "event_segmentation":
         # Prediction-error boundaries (causal locus) dominate whole-episode similarity.
         score = .20 * capability + .38 * causal + .22 * trigger + .08 * source + .07 * feedback + .05 * specificity
-    elif strategy == "split_attractor":
+    elif strategy in {"split_attractor", "split_attractor_lenient"}:
         # Balance live causal/trigger resonance with slow verification reliability.
         score = .26 * capability + .30 * causal + .22 * trigger + .08 * source + .09 * feedback + .05 * specificity
     else:  # v23_modular
@@ -1019,7 +1046,7 @@ class IndexedLTM:
         capability_affinities = _situation_capability_affinities(task_id, task_text)
         task_key = self._matching_task_key(task_id)
         repo = repository_family(task_id)
-        if policy in {"soft_grounding_v22", "modular_reverse_v23", *_V24_POLICIES}:
+        if policy in {"soft_grounding_v22", "modular_reverse_v23", *_V24_V25_POLICIES}:
             capability = max(
                 capability_affinities,
                 key=lambda name: capability_affinities[name],
@@ -1062,7 +1089,7 @@ class IndexedLTM:
             "isolated_v15", "layered_v15", "consensus_v15",
             "transfer_v15", "transfer_v16", "adaptive_v17", "competitive_v18", "bridge_v19",
             "evidence_gated_v20", "failure_locked_v21", "soft_grounding_v22", "modular_reverse_v23",
-            *_V24_POLICIES,
+            *_V24_V25_POLICIES,
         }
         if policy in {"situation_v13", "experience_v14", *relational_policies} and task_key:
             capsule, situation = (self._layered_capsule(task_key)
@@ -1176,6 +1203,12 @@ class IndexedLTM:
         live_symbols = _extract_live_symbols(live_text)
         confirmed_failure = "METACORSI_CONFIRMED_FAILURE_EVIDENCE" in live_text
         has_rca_directive = "METACORSI RCA" in live_text
+        has_diagnostic_evidence = (
+            confirmed_failure
+            or has_rca_directive
+            or _has_diagnostic_failure_evidence(live_text)
+        )
+        is_v25_lenient = policy == "split_attractor_v25_lenient"
 
         task_key = self._matching_task_key(task_id)
         task_records = tuple(
@@ -1264,8 +1297,13 @@ class IndexedLTM:
                 "status", "diff", "identity", "file", "files", "line", "lines",
                 "code", "path", "dir", "run", "check", "checks",
             }
+            stop_tags = (
+                _GENERIC_SHELL_STOP_TAGS | _V25_LENIENT_GENERIC_STOP_TAGS
+                if is_v25_lenient
+                else _GENERIC_SHELL_STOP_TAGS
+            )
             effective_triggers = tuple(
-                t for t in abstract.trigger_tags if t not in _GENERIC_SHELL_STOP_TAGS
+                t for t in abstract.trigger_tags if t not in stop_tags
             )
             if not effective_triggers:
                 task_toks = {
@@ -1279,7 +1317,7 @@ class IndexedLTM:
                             set(rec.atom.tags or knowledge_tags(rec.atom.content))
                             - task_toks
                             - _RELATION_STOP_TAGS
-                            - _GENERIC_SHELL_STOP_TAGS
+                            - stop_tags
                         ):
                             fallback_tags[t] = fallback_tags.get(t, 0) + 1
                 effective_triggers = tuple(
@@ -1346,25 +1384,63 @@ class IndexedLTM:
             # a reflected same-task near-miss invariant in Working Memory, keep
             # cross-task schemas inhibited unless a confirmed test failure requires
             # cross-task diagnostic rescue.
-            fast_delta_allows_cross_task = (
-                not (has_exact_fast_delta or has_reflected_near_miss)
-            ) or (
-                confirmed_failure
-                and len(matched_cues) >= 2
-                and locus_in_live
-                and cap_score >= 0.25
-            )
-            cue_satisfied = (
-                len(matched_cues) >= 1
-                or (confirmed_failure and locus_in_live)
-            )
-            condition_matched = (
-                bool(live_text)
-                and cap_or_causal_aligned
-                and fast_delta_allows_cross_task
-                and cue_satisfied
-                and (locus_in_live or locus_in_task or confirmed_failure or has_rca_directive)
-            )
+            if is_v25_lenient:
+                # Preserve verified exact-task Fast Delta recipes; for unresolved
+                # tasks (even with near-miss reflections), allow a downweighted
+                # diagnostic hypothesis when a confirmed test failure hits a live
+                # causal locus.
+                fast_delta_allows_cross_task = (
+                    not has_exact_fast_delta
+                ) or (
+                    confirmed_failure
+                    and locus_in_live
+                    and len(matched_cues) >= 2
+                    and cap_score >= 0.25
+                )
+                # V25-Lenient Improvement 1: never open the gate on bare lexical
+                # overlap alone. Require concrete diagnostic/failure evidence AND
+                # live causal-locus alignment. Confirmed test failures with a live
+                # causal locus permit cross-capability diagnostic transfer; non-test
+                # RCA/error traces additionally require multi-signal structural support.
+                structural_cue_ok = (
+                    (confirmed_failure and locus_in_live)
+                    or (len(matched_cues) >= 2 and (live_cap_score >= 0.25 or cap_score >= 0.35))
+                    or (
+                        has_rca_directive
+                        and locus_in_live
+                        and len(matched_cues) >= 1
+                        and bool(live_symbols)
+                        and (live_cap_score >= 0.25 or cap_score >= 0.35)
+                    )
+                )
+                condition_matched = (
+                    bool(live_text)
+                    and has_diagnostic_evidence
+                    and locus_in_live
+                    and cap_or_causal_aligned
+                    and fast_delta_allows_cross_task
+                    and structural_cue_ok
+                )
+            else:
+                fast_delta_allows_cross_task = (
+                    not (has_exact_fast_delta or has_reflected_near_miss)
+                ) or (
+                    confirmed_failure
+                    and len(matched_cues) >= 2
+                    and locus_in_live
+                    and cap_score >= 0.25
+                )
+                cue_satisfied = (
+                    len(matched_cues) >= 1
+                    or (confirmed_failure and locus_in_live)
+                )
+                condition_matched = (
+                    bool(live_text)
+                    and cap_or_causal_aligned
+                    and fast_delta_allows_cross_task
+                    and cue_satisfied
+                    and (locus_in_live or locus_in_task or confirmed_failure or has_rca_directive)
+                )
 
             # Reverse-ground to Top-1 target-disjoint passing source episode
             by_task: dict[str, list[AtomRecord]] = {}
@@ -1417,34 +1493,74 @@ class IndexedLTM:
                 ),
             )
             chosen: list[AtomRecord] = []
-            for kind in ("R", "F", "S"):
+            role_kinds = ("R", "S", "F") if is_v25_lenient else ("R", "F", "S")
+            for kind in role_kinds:
                 match = next((record for record in source_records if record.atom.kind == kind), None)
                 if match:
                     chosen.append(match)
             if not chosen:
                 chosen = source_records[:2]
             selected_source_atoms = tuple(record.atom.atom_id for record in chosen)
-            episode_roles = "; ".join(
-                f"{record.atom.kind}={_semantic_episode_projection(record.atom.content)}"
-                for record in chosen
-            )
-            symbol_clause = (
-                f" Bind directly to observed repository objects: {', '.join(live_symbols)}."
-                if live_symbols
-                else ""
-            )
-            actions = (
-                f"SPLIT-ATTRACTOR MODULE: {abstract.invariant}",
-                f"SOURCE EPISODE {source_task}: {episode_roles}",
-                (
-                    "TARGET ROLE BINDING: bind state, boundary, and consumer roles to current evidence;"
-                    f"{symbol_clause} never copy source files or symbols unless independently present here."
-                ),
-            )
-            actions = tuple(re.sub(r"\s+", " ", item).strip()[:240] for item in actions)
-            base_residual = 0.25 if has_verified_task_memory else 0.65
-            residual_weight = base_residual * (0.25 + 0.75 * source_match_score)
-            local_weight = 1.0 - residual_weight
+            if is_v25_lenient:
+                episode_roles = "; ".join(
+                    (
+                        f"F(tentative_clue)={_semantic_episode_projection(record.atom.content)}"
+                        if record.atom.kind == "F"
+                        else f"{record.atom.kind}={_semantic_episode_projection(record.atom.content)}"
+                    )
+                    for record in chosen
+                )
+                symbol_clause = (
+                    f" Observed symbols to inspect: {', '.join(live_symbols)}."
+                    if live_symbols
+                    else ""
+                )
+                actions = (
+                    f"DIAGNOSTIC HYPOTHESIS (low-weight prior): {abstract.invariant}",
+                    f"ANALOGICAL REFERENCE {source_task} (non-binding clue): {episode_roles}",
+                    (
+                        "DIAGNOSTIC CHECK: check whether current repository evidence exhibits this causal boundary;"
+                        f"{symbol_clause} treat as a tentative hypothesis, not an edit command—discard if local code disagrees."
+                    ),
+                )
+                actions = tuple(re.sub(r"\s+", " ", item).strip()[:240] for item in actions)
+                # V25-Lenient Improvement 3: downweight the cross-task proposal so
+                # local repository evidence always retains clear majority authority.
+                base_residual = 0.12 if has_verified_task_memory else 0.28
+                residual_weight = min(0.28, base_residual * (0.25 + 0.75 * source_match_score))
+                local_weight = 1.0 - residual_weight
+                strategy_label = "split_attractor_lenient"
+                authority_label = "DIAGNOSTIC_HYPOTHESIS"
+                materialization_protocol: tuple[str, ...] = ()
+            else:
+                episode_roles = "; ".join(
+                    f"{record.atom.kind}={_semantic_episode_projection(record.atom.content)}"
+                    for record in chosen
+                )
+                symbol_clause = (
+                    f" Bind directly to observed repository objects: {', '.join(live_symbols)}."
+                    if live_symbols
+                    else ""
+                )
+                actions = (
+                    f"SPLIT-ATTRACTOR MODULE: {abstract.invariant}",
+                    f"SOURCE EPISODE {source_task}: {episode_roles}",
+                    (
+                        "TARGET ROLE BINDING: bind state, boundary, and consumer roles to current evidence;"
+                        f"{symbol_clause} never copy source files or symbols unless independently present here."
+                    ),
+                )
+                actions = tuple(re.sub(r"\s+", " ", item).strip()[:240] for item in actions)
+                base_residual = 0.25 if has_verified_task_memory else 0.65
+                residual_weight = base_residual * (0.25 + 0.75 * source_match_score)
+                local_weight = 1.0 - residual_weight
+                strategy_label = "split_attractor"
+                authority_label = "ROLE_BOUND_RESIDUAL"
+                materialization_protocol = (
+                    "Use a direct edit command; do not spend a turn planning shell quoting.",
+                    "A command may be up to 1600 characters; compact python -c, printf, sed, or git apply is allowed.",
+                    "After each edit run git diff --check plus repository build or typecheck before expanding.",
+                )
             bindings = {
                 "task": task_id,
                 "repository": repository,
@@ -1461,7 +1577,10 @@ class IndexedLTM:
                 "source_situations": ",".join(sorted(support_tasks)),
                 "counterevidence": str(rejected),
                 "module": f"{abstract.capability}/{abstract.causal_locus}",
-                "memory_strategy": "split_attractor",
+                "memory_strategy": strategy_label,
+                "authority": authority_label,
+                "proposal_downweighted": "true" if is_v25_lenient else "false",
+                "diagnostic_tone": "true" if is_v25_lenient else "false",
                 "source_episode": source_task,
                 "source_episode_match": f"{source_match_score:.3f}",
                 "local_episode_weight": f"{local_weight:.3f}",
@@ -1476,11 +1595,6 @@ class IndexedLTM:
                 "build/typecheck succeeds",
                 "one focused counterexample turns green",
                 "independent F2P and P2P verifier decides promotion",
-            )
-            materialization_protocol = (
-                "Use a direct edit command; do not spend a turn planning shell quoting.",
-                "A command may be up to 1600 characters; compact python -c, printf, sed, or git apply is allowed.",
-                "After each edit run git diff --check plus repository build or typecheck before expanding.",
             )
             activation = matched_cues[:3] if matched_cues else (
                 f"capability={abstract.capability}",
@@ -1523,6 +1637,7 @@ class IndexedLTM:
         )
         pfg_summary = {
             "has_live_evidence": bool(live_text),
+            "has_diagnostic_evidence": has_diagnostic_evidence,
             "evidence_loci": sorted(evidence_loci),
             "live_symbols": list(live_symbols),
             "confirmed_failure": confirmed_failure,
@@ -1540,10 +1655,15 @@ class IndexedLTM:
         persists them with the episode; post-verifier evolution marks each
         receipt verified or rejected and consolidates that evidence next turn.
         """
-        if policy in {"split_attractor_v24", "naive_latch_v24"}:
+        if policy in {"split_attractor_v24", "naive_latch_v24", "split_attractor_v25_lenient"}:
             from .split_attractor import SplitAttractorWM
 
-            mode = "naive" if policy == "naive_latch_v24" else "sa"
+            if policy == "naive_latch_v24":
+                mode = "naive"
+            elif policy == "split_attractor_v25_lenient":
+                mode = "lenient"
+            else:
+                mode = "sa"
             bundle, signals, pfg_summary = self.score_candidates(
                 task_id=task_id,
                 task_text=task_text,
@@ -1555,6 +1675,7 @@ class IndexedLTM:
             step_res = wm.step(
                 signals,
                 has_live_evidence=bool(repository_evidence.strip()),
+                has_diagnostic_evidence=pfg_summary.get("has_diagnostic_evidence"),
                 pfg_summary=pfg_summary,
             )
             groundings = (step_res.active_grounding,) if step_res.active_grounding else ()
@@ -1962,6 +2083,7 @@ class IndexedLTM:
                     "hippocampal_index": "SPARSE EPISODIC INDEX",
                     "event_segmentation": "EVENT-BOUNDARY SEGMENT",
                     "split_attractor": "SPLIT-ATTRACTOR MODULE",
+                    "split_attractor_lenient": "SPLIT-ATTRACTOR V25-LENIENT DIAGNOSTIC PRIOR",
                 }[memory_strategy]
                 target_instruction = (
                     "TARGET ROLE BINDING: bind state, boundary, and consumer roles to current evidence; "
@@ -2143,7 +2265,7 @@ def render_indexed_bundle(bundle: RetrievalBundle, policy: str = "full_v1") -> s
             )
             grouped.extend(residual[:2])
         atoms = grouped
-    elif policy in {"situation_v13", "experience_v14", "isolated_v15", "layered_v15", "consensus_v15", "transfer_v15", "transfer_v16", "adaptive_v17", "competitive_v18", "bridge_v19", "evidence_gated_v20", "failure_locked_v21", "soft_grounding_v22", "modular_reverse_v23", *_V24_POLICIES}:
+    elif policy in {"situation_v13", "experience_v14", "isolated_v15", "layered_v15", "consensus_v15", "transfer_v15", "transfer_v16", "adaptive_v17", "competitive_v18", "bridge_v19", "evidence_gated_v20", "failure_locked_v21", "soft_grounding_v22", "modular_reverse_v23", *_V24_V25_POLICIES}:
         capsule_ids = set(bundle.audit["buckets"].get("situation_capsule") or ())
         capsule_ids.update(bundle.audit["buckets"].get("layered_capsule") or ())
         capsule = [atom for atom in atoms if atom.atom_id in capsule_ids]
@@ -2154,7 +2276,7 @@ def render_indexed_bundle(bundle: RetrievalBundle, policy: str = "full_v1") -> s
         situation = bundle.audit.get("situation") or {}
         relation_line = ("- RELATIONAL MEMORY: the frozen champion is the stable trunk; "
                          "the exact-task delta is an adaptation branch and cannot evict it."
-                         if policy in {"isolated_v15", "layered_v15", "consensus_v15", "transfer_v15", "transfer_v16", "adaptive_v17", "competitive_v18", "bridge_v19", "evidence_gated_v20", "failure_locked_v21", "soft_grounding_v22", "modular_reverse_v23", *_V24_POLICIES}
+                         if policy in {"isolated_v15", "layered_v15", "consensus_v15", "transfer_v15", "transfer_v16", "adaptive_v17", "competitive_v18", "bridge_v19", "evidence_gated_v20", "failure_locked_v21", "soft_grounding_v22", "modular_reverse_v23", *_V24_V25_POLICIES}
                          else "- SITUATION GRAPH: one verified episode family is bound into working memory.")
         lines.extend((
             relation_line,
@@ -2168,21 +2290,21 @@ def render_indexed_bundle(bundle: RetrievalBundle, policy: str = "full_v1") -> s
     for atom in atoms:
         role = "RETENTION ANCHOR" if atom.atom_id in anchor_ids else labels[atom.kind]
         if (policy in {"retention_v8", "hierarchical_v9", "feedback_weighted_v10", "champion_v11",
-                       "situation_v13", "experience_v14", "isolated_v15", "layered_v15", "consensus_v15", "transfer_v15", "transfer_v16", "adaptive_v17", "competitive_v18", "bridge_v19", "evidence_gated_v20", "failure_locked_v21", "soft_grounding_v22", "modular_reverse_v23", *_V24_POLICIES}
+                       "situation_v13", "experience_v14", "isolated_v15", "layered_v15", "consensus_v15", "transfer_v15", "transfer_v16", "adaptive_v17", "competitive_v18", "bridge_v19", "evidence_gated_v20", "failure_locked_v21", "soft_grounding_v22", "modular_reverse_v23", *_V24_V25_POLICIES}
                 and atom.atom_id in anchor_ids):
             role = f"RETENTION ANCHOR/{labels[atom.kind]}"
         if (policy == "feedback_weighted_v10"
                 and atom.atom_id in set(bundle.audit.get("provisional_task") or ())):
             role = f"RESIDUAL COUNTEREXAMPLE/{labels[atom.kind]}"
-        if policy in {"isolated_v15", "layered_v15", "consensus_v15", "transfer_v15", "transfer_v16", "adaptive_v17", "competitive_v18", "bridge_v19", "evidence_gated_v20", "failure_locked_v21", "soft_grounding_v22", "modular_reverse_v23", *_V24_POLICIES}:
+        if policy in {"isolated_v15", "layered_v15", "consensus_v15", "transfer_v15", "transfer_v16", "adaptive_v17", "competitive_v18", "bridge_v19", "evidence_gated_v20", "failure_locked_v21", "soft_grounding_v22", "modular_reverse_v23", *_V24_V25_POLICIES}:
             delta_ids = set(bundle.audit["buckets"].get("delta_branch") or ())
             layer = "DELTA BRANCH" if atom.atom_id in delta_ids else "STABLE BACKBONE"
             role = f"{layer}/{labels[atom.kind]}"
         compact_policy = policy in {"capsule_v2", "boundary_v3", "executable_v4",
                                     "retention_v8", "hierarchical_v9", "feedback_weighted_v10", "champion_v11",
-                                    "situation_v13", "experience_v14", "isolated_v15", "layered_v15", "consensus_v15", "transfer_v15", "transfer_v16", "adaptive_v17", "competitive_v18", "bridge_v19", "evidence_gated_v20", "failure_locked_v21", "soft_grounding_v22", "modular_reverse_v23", *_V24_POLICIES}
+                                    "situation_v13", "experience_v14", "isolated_v15", "layered_v15", "consensus_v15", "transfer_v15", "transfer_v16", "adaptive_v17", "competitive_v18", "bridge_v19", "evidence_gated_v20", "failure_locked_v21", "soft_grounding_v22", "modular_reverse_v23", *_V24_V25_POLICIES}
         content_limit = 1500 if policy == "experience_v14" else (
-            1000 if policy in _V24_POLICIES else (
+            1000 if policy in _V24_V25_POLICIES else (
                 520 if policy in {"retention_v8", "hierarchical_v9", "feedback_weighted_v10", "champion_v11", "situation_v13",
                                   "isolated_v15", "layered_v15", "consensus_v15", "transfer_v15", "transfer_v16", "adaptive_v17", "competitive_v18", "bridge_v19", "evidence_gated_v20", "failure_locked_v21", "soft_grounding_v22", "modular_reverse_v23"} else 260
             )
@@ -2193,7 +2315,7 @@ def render_indexed_bundle(bundle: RetrievalBundle, policy: str = "full_v1") -> s
             lines[-1] = f"- {role}: {content} [id={atom.atom_id}]"
     if policy in {"capsule_v2", "boundary_v3", "executable_v4",
                   "retention_v8", "hierarchical_v9", "feedback_weighted_v10", "champion_v11",
-                  "situation_v13", "experience_v14", "isolated_v15", "layered_v15", "consensus_v15", "transfer_v15", "transfer_v16", "adaptive_v17", "competitive_v18", "bridge_v19", "evidence_gated_v20", "failure_locked_v21", "soft_grounding_v22", "modular_reverse_v23", *_V24_POLICIES}:
+                  "situation_v13", "experience_v14", "isolated_v15", "layered_v15", "consensus_v15", "transfer_v15", "transfer_v16", "adaptive_v17", "competitive_v18", "bridge_v19", "evidence_gated_v20", "failure_locked_v21", "soft_grounding_v22", "modular_reverse_v23", *_V24_V25_POLICIES}:
         counts = {key: len(value) for key, value in bundle.audit["buckets"].items()}
         lines.append("- RETRIEVAL AUDIT: " + json.dumps({
             "task": bundle.audit["task_key"], "capability": bundle.audit["capability"],
@@ -2219,6 +2341,15 @@ def render_grounded_application(bundle: RetrievalBundle,
                 f"  hypotheses={list(record.instantiated_action)}",
                 "  authority=DIAGNOSIS_ONLY: do not edit from this memory; first confirm one causal edge in current source, trace, or focused test.",
                 f"  scope_guard={list(record.scope_guard)}",
+                f"  verify={list(record.verification_plan)}",
+            ))
+        elif policy == "split_attractor_v25_lenient":
+            lines.extend((
+                f"- SPLIT-ATTRACTOR V25-LENIENT DIAGNOSTIC PRIOR {record.grounding_id}: strategy={record.bindings.get('memory_strategy')}; module={record.bindings.get('module')}; abstract={record.abstract_id}",
+                f"  mixture=local_episode:{record.bindings.get('local_episode_weight')} + diagnostic_prior:{record.bindings.get('abstract_residual_weight')} (downweighted)",
+                f"  reference_episode={record.bindings.get('source_episode')}; grounded_atoms={record.bindings.get('grounded_atom_ids')}",
+                f"  matched_cues={record.bindings.get('target_roles')}; live_symbols={record.bindings.get('live_symbols', 'n/a')}; diagnostic_notes={list(record.instantiated_action)}",
+                "  authority=DIAGNOSTIC_HYPOTHESIS: treat this low-weight cross-task prior as a diagnostic clue, NOT an edit command; verify the causal mechanism against current repository code and focused tests, and ignore it if local evidence disagrees.",
                 f"  verify={list(record.verification_plan)}",
             ))
         elif policy in {"modular_reverse_v23", *_V24_POLICIES}:
@@ -2275,7 +2406,7 @@ def render_grounded_application(bundle: RetrievalBundle,
     if policy in {"boundary_v3", "executable_v4"}:
         return rendered[:4600]
     if policy in {"retention_v8", "hierarchical_v9", "feedback_weighted_v10", "champion_v11",
-                  "situation_v13", "experience_v14", "isolated_v15", "layered_v15", "consensus_v15", "transfer_v15", "transfer_v16", "adaptive_v17", "competitive_v18", "bridge_v19", "evidence_gated_v20", "failure_locked_v21", "soft_grounding_v22", "modular_reverse_v23", *_V24_POLICIES}:
+                  "situation_v13", "experience_v14", "isolated_v15", "layered_v15", "consensus_v15", "transfer_v15", "transfer_v16", "adaptive_v17", "competitive_v18", "bridge_v19", "evidence_gated_v20", "failure_locked_v21", "soft_grounding_v22", "modular_reverse_v23", *_V24_V25_POLICIES}:
         return rendered[:6800]
     return rendered
 
@@ -2285,9 +2416,21 @@ def render_split_attractor_directive(
     step_result: Any,
     policy: str = "split_attractor_v24",
 ) -> str:
-    """Render dynamic V24 SA-WM knowledge injection or re-inhibitory retraction directive."""
+    """Render dynamic V24/V25 SA-WM knowledge injection or re-inhibitory retraction directive."""
+    is_v25_lenient = (
+        policy == "split_attractor_v25_lenient"
+        or getattr(step_result, "mode", None) == "lenient"
+    )
     if step_result.transition == "reinhibitory_erase":
         retracted = step_result.previous_abstract_id or "previous-schema"
+        if is_v25_lenient:
+            return (
+                "\n\n[SPLIT-ATTRACTOR V25-LENIENT DIAGNOSTIC RETRACTION]:\n"
+                f"Gate g_t=0 (state={step_result.state}; reason={step_result.reason}). "
+                f"The tentative cross-task diagnostic hypothesis ({retracted}) is no longer "
+                "supported by current repository evidence and has been retired into short-term "
+                "refractory inhibition. Re-anchor diagnosis on local RCA and live code/test observations."
+            )
         return (
             "\n\n[SPLIT-ATTRACTOR RE-INHIBITORY RESET]:\n"
             f"Gate g_t=0 (state={step_result.state}; reason={step_result.reason}). "
@@ -2299,6 +2442,18 @@ def render_split_attractor_directive(
         record = step_result.active_grounding
         h_val = step_result.h_scores.get(step_result.active_abstract_id or "", 0.0)
         p_val = step_result.p_scores.get(step_result.active_abstract_id or "", 0.0)
+        if is_v25_lenient:
+            lines = [
+                f"\n\n[SPLIT-ATTRACTOR V25-LENIENT DIAGNOSTIC HYPOTHESIS (mode={step_result.mode}; "
+                f"gate=1; transition={step_result.transition}; p={p_val:.3f}; h={h_val:.3f})]:",
+                f"- DIAGNOSTIC PRIOR {record.grounding_id}: strategy={record.bindings.get('memory_strategy')}; module={record.bindings.get('module')}; abstract={record.abstract_id}",
+                f"  mixture=local_episode:{record.bindings.get('local_episode_weight')} + diagnostic_prior:{record.bindings.get('abstract_residual_weight')} (downweighted)",
+                f"  reference_episode={record.bindings.get('source_episode')}; grounded_atoms={record.bindings.get('grounded_atom_ids')}",
+                f"  matched_cues={record.bindings.get('target_roles')}; live_symbols={record.bindings.get('live_symbols', 'n/a')}; diagnostic_notes={list(record.instantiated_action)}",
+                "  authority=DIAGNOSTIC_HYPOTHESIS: treat this low-weight cross-task prior as a diagnostic clue, NOT an edit command; verify whether the suspected causal boundary holds in current code/tests before acting, and ignore it if local evidence points elsewhere.",
+                f"  verify={list(record.verification_plan)}",
+            ]
+            return "\n".join(lines)
         lines = [
             f"\n\n[SPLIT-ATTRACTOR DISINHIBITORY WRITE (mode={step_result.mode}; "
             f"gate=1; transition={step_result.transition}; p={p_val:.3f}; h={h_val:.3f})]:",

@@ -520,7 +520,11 @@ class AgentHarness(BaseAgent):
         candidate_seed = await self._resume_candidate(environment)
         initial = await environment.exec("pwd && find . -maxdepth 2 -type f | head -80", timeout_sec=60)
         observation = (initial.stdout or "") + (initial.stderr or "")
-        v24_split_attractor = brain.ltm_policy in {"split_attractor_v24", "naive_latch_v24"}
+        v24_split_attractor = brain.ltm_policy in {
+            "split_attractor_v24",
+            "naive_latch_v24",
+            "split_attractor_v25_lenient",
+        }
         v24_predictive = brain.ltm_policy == "predictive_coding_v24"
         failure_locked = brain.ltm_policy == "failure_locked_v21"
         evidence_gated = brain.ltm_policy in {

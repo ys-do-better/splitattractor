@@ -3,88 +3,130 @@
     "modular_reverse_v23": {
       "step0_premature_lock_on_novel_tasks": "6/8",
       "step0_negative_transfer_risk_rate": 0.75,
+      "lexical_only_false_opens": "12/20",
       "fast_delta_non_interference_rate": "2/5",
       "live_evidence_causal_alignment": "11/20",
-      "hard4_multi_boundary_or_symbol_grounding": "0/4"
+      "hard4_multi_boundary_or_symbol_grounding": "0/4",
+      "mean_residual_weight": 0.2387
     },
     "naive_latch_v24": {
       "step0_premature_lock_on_novel_tasks": "0/8",
       "step0_negative_transfer_risk_rate": 0.0,
+      "lexical_only_false_opens": "12/20",
       "fast_delta_non_interference_rate": "5/5",
-      "live_evidence_causal_alignment": "19/20",
-      "hard4_multi_boundary_or_symbol_grounding": "2/4"
+      "live_evidence_causal_alignment": "16/20",
+      "hard4_multi_boundary_or_symbol_grounding": "0/4",
+      "mean_residual_weight": 0.2217
     },
     "split_attractor_v24": {
       "step0_premature_lock_on_novel_tasks": "0/8",
       "step0_negative_transfer_risk_rate": 0.0,
+      "lexical_only_false_opens": "12/20",
+      "fast_delta_non_interference_rate": "5/5",
+      "live_evidence_causal_alignment": "16/20",
+      "hard4_multi_boundary_or_symbol_grounding": "0/4",
+      "mean_residual_weight": 0.2217
+    },
+    "split_attractor_v25_lenient": {
+      "step0_premature_lock_on_novel_tasks": "0/8",
+      "step0_negative_transfer_risk_rate": 0.0,
+      "lexical_only_false_opens": "0/20",
       "fast_delta_non_interference_rate": "5/5",
       "live_evidence_causal_alignment": "19/20",
-      "hard4_multi_boundary_or_symbol_grounding": "2/4"
+      "hard4_multi_boundary_or_symbol_grounding": "2/4",
+      "mean_residual_weight": 0.1029
     },
     "sleep_consolidation_v24": {
       "step0_premature_lock_on_novel_tasks": "0/8",
       "step0_negative_transfer_risk_rate": 0.0,
+      "lexical_only_false_opens": "15/20",
       "fast_delta_non_interference_rate": "5/5",
       "live_evidence_causal_alignment": "15/20",
-      "hard4_multi_boundary_or_symbol_grounding": "3/4"
+      "hard4_multi_boundary_or_symbol_grounding": "3/4",
+      "mean_residual_weight": 0.3867
     },
     "predictive_coding_v24": {
       "step0_premature_lock_on_novel_tasks": "0/8",
       "step0_negative_transfer_risk_rate": 0.0,
+      "lexical_only_false_opens": "12/20",
       "fast_delta_non_interference_rate": "5/5",
       "live_evidence_causal_alignment": "19/20",
-      "hard4_multi_boundary_or_symbol_grounding": "4/4"
+      "hard4_multi_boundary_or_symbol_grounding": "4/4",
+      "mean_residual_weight": 0.4056
     },
     "engram_ensemble_v24": {
       "step0_premature_lock_on_novel_tasks": "0/8",
       "step0_negative_transfer_risk_rate": 0.0,
+      "lexical_only_false_opens": "15/20",
       "fast_delta_non_interference_rate": "5/5",
       "live_evidence_causal_alignment": "18/20",
-      "hard4_multi_boundary_or_symbol_grounding": "4/4"
+      "hard4_multi_boundary_or_symbol_grounding": "4/4",
+      "mean_residual_weight": 0.3974
     }
   },
   "k29_20task_audit": {
     "modular_reverse_v23": {
       "step0_premature_lock_on_novel_tasks": "6/8",
       "step0_negative_transfer_risk_rate": 0.75,
+      "lexical_only_false_opens": "12/20",
       "fast_delta_non_interference_rate": "0/0",
       "live_evidence_causal_alignment": "9/20",
-      "hard4_multi_boundary_or_symbol_grounding": "0/4"
+      "hard4_multi_boundary_or_symbol_grounding": "0/4",
+      "mean_residual_weight": 0.2387
     },
     "naive_latch_v24": {
       "step0_premature_lock_on_novel_tasks": "0/8",
       "step0_negative_transfer_risk_rate": 0.0,
+      "lexical_only_false_opens": "13/20",
       "fast_delta_non_interference_rate": "0/0",
-      "live_evidence_causal_alignment": "19/20",
-      "hard4_multi_boundary_or_symbol_grounding": "4/4"
+      "live_evidence_causal_alignment": "12/20",
+      "hard4_multi_boundary_or_symbol_grounding": "0/4",
+      "mean_residual_weight": 0.2189
     },
     "split_attractor_v24": {
       "step0_premature_lock_on_novel_tasks": "0/8",
       "step0_negative_transfer_risk_rate": 0.0,
+      "lexical_only_false_opens": "13/20",
+      "fast_delta_non_interference_rate": "0/0",
+      "live_evidence_causal_alignment": "12/20",
+      "hard4_multi_boundary_or_symbol_grounding": "0/4",
+      "mean_residual_weight": 0.2189
+    },
+    "split_attractor_v25_lenient": {
+      "step0_premature_lock_on_novel_tasks": "0/8",
+      "step0_negative_transfer_risk_rate": 0.0,
+      "lexical_only_false_opens": "0/20",
       "fast_delta_non_interference_rate": "0/0",
       "live_evidence_causal_alignment": "19/20",
-      "hard4_multi_boundary_or_symbol_grounding": "4/4"
+      "hard4_multi_boundary_or_symbol_grounding": "4/4",
+      "mean_residual_weight": 0.0947
     },
     "sleep_consolidation_v24": {
       "step0_premature_lock_on_novel_tasks": "0/8",
       "step0_negative_transfer_risk_rate": 0.0,
+      "lexical_only_false_opens": "20/20",
       "fast_delta_non_interference_rate": "0/0",
       "live_evidence_causal_alignment": "13/20",
-      "hard4_multi_boundary_or_symbol_grounding": "2/4"
+      "hard4_multi_boundary_or_symbol_grounding": "2/4",
+      "mean_residual_weight": 0.4
     },
     "predictive_coding_v24": {
       "step0_premature_lock_on_novel_tasks": "0/8",
       "step0_negative_transfer_risk_rate": 0.0,
+      "lexical_only_false_opens": "14/20",
       "fast_delta_non_interference_rate": "0/0",
       "live_evidence_causal_alignment": "18/20",
-      "hard4_multi_boundary_or_symbol_grounding": "4/4"
+      "hard4_multi_boundary_or_symbol_grounding": "4/4",
+      "mean_residual_weight": 0.4056
     },
     "engram_ensemble_v24": {
       "step0_premature_lock_on_novel_tasks": "0/8",
       "step0_negative_transfer_risk_rate": 0.0,
+      "lexical_only_false_opens": "20/20",
       "fast_delta_non_interference_rate": "0/0",
       "live_evidence_causal_alignment": "18/20",
-      "hard4_multi_boundary_or_symbol_grounding": "4/4"
+      "hard4_multi_boundary_or_symbol_grounding": "4/4",
+      "mean_residual_weight": 0.3974
     }
   },
   "dev5_trajectory_replay_on_k28": {
@@ -101,7 +143,22 @@
         ],
         "mean_retraction_latency": 3.0,
         "tracking_steps": 13,
-        "latched_steps": 11
+        "latched_steps": 11,
+        "noise_top1_filtered_steps": 0
+      },
+      "v25_lenient": {
+        "mode": "lenient",
+        "total_steps": 24,
+        "disinhibitory_writes": 2,
+        "reinhibitory_erases": 1,
+        "unjustified_switches": 0,
+        "retraction_latencies": [
+          3
+        ],
+        "mean_retraction_latency": 3.0,
+        "tracking_steps": 18,
+        "latched_steps": 6,
+        "noise_top1_filtered_steps": 0
       },
       "naive_latch": {
         "mode": "naive",
@@ -114,7 +171,8 @@
         ],
         "mean_retraction_latency": 3.0,
         "tracking_steps": 13,
-        "latched_steps": 11
+        "latched_steps": 11,
+        "noise_top1_filtered_steps": 0
       },
       "predictive_coding": {
         "activations": 5,
@@ -127,24 +185,38 @@
       "refined_split_attractor_sa": {
         "mode": "sa",
         "total_steps": 25,
-        "disinhibitory_writes": 1,
+        "disinhibitory_writes": 2,
+        "reinhibitory_erases": 1,
+        "unjustified_switches": 0,
+        "retraction_latencies": [],
+        "mean_retraction_latency": 0.0,
+        "tracking_steps": 5,
+        "latched_steps": 20,
+        "noise_top1_filtered_steps": 0
+      },
+      "v25_lenient": {
+        "mode": "lenient",
+        "total_steps": 25,
+        "disinhibitory_writes": 0,
         "reinhibitory_erases": 0,
         "unjustified_switches": 0,
         "retraction_latencies": [],
         "mean_retraction_latency": 0.0,
-        "tracking_steps": 1,
-        "latched_steps": 24
+        "tracking_steps": 25,
+        "latched_steps": 0,
+        "noise_top1_filtered_steps": 0
       },
       "naive_latch": {
         "mode": "naive",
         "total_steps": 25,
-        "disinhibitory_writes": 5,
-        "reinhibitory_erases": 5,
-        "unjustified_switches": 6,
+        "disinhibitory_writes": 3,
+        "reinhibitory_erases": 2,
+        "unjustified_switches": 1,
         "retraction_latencies": [],
         "mean_retraction_latency": 0.0,
-        "tracking_steps": 9,
-        "latched_steps": 16
+        "tracking_steps": 12,
+        "latched_steps": 13,
+        "noise_top1_filtered_steps": 0
       },
       "predictive_coding": {
         "activations": 4,
@@ -157,32 +229,40 @@
       "refined_split_attractor_sa": {
         "mode": "sa",
         "total_steps": 24,
-        "disinhibitory_writes": 4,
-        "reinhibitory_erases": 3,
+        "disinhibitory_writes": 0,
+        "reinhibitory_erases": 0,
+        "unjustified_switches": 0,
+        "retraction_latencies": [],
+        "mean_retraction_latency": 0.0,
+        "tracking_steps": 24,
+        "latched_steps": 0,
+        "noise_top1_filtered_steps": 0
+      },
+      "v25_lenient": {
+        "mode": "lenient",
+        "total_steps": 24,
+        "disinhibitory_writes": 2,
+        "reinhibitory_erases": 1,
         "unjustified_switches": 0,
         "retraction_latencies": [
-          0,
-          0,
-          3
+          13
         ],
-        "mean_retraction_latency": 1.0,
-        "tracking_steps": 10,
-        "latched_steps": 14
+        "mean_retraction_latency": 13.0,
+        "tracking_steps": 15,
+        "latched_steps": 9,
+        "noise_top1_filtered_steps": 0
       },
       "naive_latch": {
         "mode": "naive",
         "total_steps": 24,
-        "disinhibitory_writes": 4,
-        "reinhibitory_erases": 4,
-        "unjustified_switches": 3,
-        "retraction_latencies": [
-          0,
-          0,
-          3
-        ],
-        "mean_retraction_latency": 1.0,
-        "tracking_steps": 11,
-        "latched_steps": 13
+        "disinhibitory_writes": 0,
+        "reinhibitory_erases": 0,
+        "unjustified_switches": 0,
+        "retraction_latencies": [],
+        "mean_retraction_latency": 0.0,
+        "tracking_steps": 24,
+        "latched_steps": 0,
+        "noise_top1_filtered_steps": 0
       },
       "predictive_coding": {
         "activations": 5,
@@ -201,7 +281,20 @@
         "retraction_latencies": [],
         "mean_retraction_latency": 0.0,
         "tracking_steps": 25,
-        "latched_steps": 0
+        "latched_steps": 0,
+        "noise_top1_filtered_steps": 0
+      },
+      "v25_lenient": {
+        "mode": "lenient",
+        "total_steps": 25,
+        "disinhibitory_writes": 0,
+        "reinhibitory_erases": 0,
+        "unjustified_switches": 0,
+        "retraction_latencies": [],
+        "mean_retraction_latency": 0.0,
+        "tracking_steps": 25,
+        "latched_steps": 0,
+        "noise_top1_filtered_steps": 0
       },
       "naive_latch": {
         "mode": "naive",
@@ -212,7 +305,8 @@
         "retraction_latencies": [],
         "mean_retraction_latency": 0.0,
         "tracking_steps": 25,
-        "latched_steps": 0
+        "latched_steps": 0,
+        "noise_top1_filtered_steps": 0
       },
       "predictive_coding": {
         "activations": 2,
@@ -231,7 +325,20 @@
         "retraction_latencies": [],
         "mean_retraction_latency": 0.0,
         "tracking_steps": 25,
-        "latched_steps": 0
+        "latched_steps": 0,
+        "noise_top1_filtered_steps": 0
+      },
+      "v25_lenient": {
+        "mode": "lenient",
+        "total_steps": 25,
+        "disinhibitory_writes": 0,
+        "reinhibitory_erases": 0,
+        "unjustified_switches": 0,
+        "retraction_latencies": [],
+        "mean_retraction_latency": 0.0,
+        "tracking_steps": 25,
+        "latched_steps": 0,
+        "noise_top1_filtered_steps": 0
       },
       "naive_latch": {
         "mode": "naive",
@@ -242,7 +349,8 @@
         "retraction_latencies": [],
         "mean_retraction_latency": 0.0,
         "tracking_steps": 25,
-        "latched_steps": 0
+        "latched_steps": 0,
+        "noise_top1_filtered_steps": 0
       },
       "predictive_coding": {
         "activations": 3,

@@ -52,6 +52,7 @@ def main() -> None:
                        "competitive_v18", "bridge_v19", "evidence_gated_v20",
                        "failure_locked_v21", "soft_grounding_v22", "modular_reverse_v23",
                        "split_attractor_v24", "naive_latch_v24",
+                       "split_attractor_v25_lenient",
                        "sleep_consolidation_v24", "predictive_coding_v24", "engram_ensemble_v24",
                    ), default="full_v1",
                    help="abstract/grounding rendering and activation policy")
@@ -59,7 +60,7 @@ def main() -> None:
                        "v23_modular", "anthropic_search_notes", "anthropic_dreaming",
                        "memtree_collapsed", "memtree_traversal", "cls_dual_store",
                        "schema_assimilation", "art_resonance", "hippocampal_index",
-                       "event_segmentation", "split_attractor",
+                       "event_segmentation", "split_attractor", "split_attractor_lenient",
                        "sleep_consolidation", "predictive_coding", "engram_ensemble",
                    ), default="v23_modular",
                    help="research-matrix memory organization used by modular_reverse_v23")
