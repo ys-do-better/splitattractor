@@ -628,6 +628,118 @@ class SplitAttractorWM:
             "gate_health_status": gate_health_status,
         }
 
+    def export_state(self) -> dict[str, Any]:
+        """Serialize complete recurrent WM state for stateless multi-turn subprocess stepping."""
+        return {
+            "schema_version": 1,
+            "mode": self.mode,
+            "w1": self.w1,
+            "w2": self.w2,
+            "alpha": self.alpha,
+            "open_threshold": self.open_threshold,
+            "maintain_threshold": self.maintain_threshold,
+            "refractory_penalty": self.refractory_penalty,
+            "refractory_decay": self.refractory_decay,
+            "stagnation_threshold": self.stagnation_threshold,
+            "filter_matched_first": self.filter_matched_first,
+            "require_diagnostic_evidence": self.require_diagnostic_evidence,
+            "step_count": self.step_count,
+            "gate": self.gate,
+            "state": self.state,
+            "p_state": dict(self.p_state),
+            "h_state": dict(self.h_state),
+            "refractory": dict(self.refractory),
+            "active_abstract_id": self.active_abstract_id,
+            "active_grounding": (
+                self.active_grounding.json() if self.active_grounding is not None else None
+            ),
+            "counterevidence_onset_step": self._counterevidence_onset_step,
+            "retraction_latencies": list(self._retraction_latencies),
+            "last_error_signature": self._last_error_signature,
+            "history": [
+                {
+                    "step": item.step,
+                    "mode": item.mode,
+                    "state": item.state,
+                    "gate": item.gate,
+                    "p_scores": dict(item.p_scores),
+                    "h_scores": dict(item.h_scores),
+                    "u_scores": dict(item.u_scores),
+                    "refractory": dict(item.refractory),
+                    "active_abstract_id": item.active_abstract_id,
+                    "previous_abstract_id": item.previous_abstract_id,
+                    "transition": item.transition,
+                    "reason": item.reason,
+                    "pfg_summary": dict(item.pfg_summary),
+                }
+                for item in self.history
+            ],
+        }
+
+    def load_state(self, payload: dict[str, Any] | None) -> None:
+        """Restore recurrent WM state previously produced by export_state()."""
+        if not payload:
+            return
+        self.step_count = int(payload.get("step_count", 0))
+        self.gate = int(payload.get("gate", 0))
+        self.state = str(payload.get("state", "TRACKING"))
+        self.p_state = {str(k): float(v) for k, v in (payload.get("p_state") or {}).items()}
+        self.h_state = {str(k): float(v) for k, v in (payload.get("h_state") or {}).items()}
+        self.refractory = {
+            str(k): float(v) for k, v in (payload.get("refractory") or {}).items()
+        }
+        self.active_abstract_id = payload.get("active_abstract_id")
+        raw_g = payload.get("active_grounding")
+        if isinstance(raw_g, dict) and raw_g.get("grounding_id"):
+            self.active_grounding = GroundingRecord(
+                grounding_id=str(raw_g["grounding_id"]),
+                abstract_id=str(raw_g["abstract_id"]),
+                task=str(raw_g.get("task", "")),
+                repository=str(raw_g.get("repository", "")),
+                capability=str(raw_g.get("capability", "")),
+                context_digest=str(raw_g.get("context_digest", "")),
+                activation_evidence=tuple(raw_g.get("activation_evidence") or ()),
+                bindings={str(k): str(v) for k, v in (raw_g.get("bindings") or {}).items()},
+                instantiated_action=tuple(raw_g.get("instantiated_action") or ()),
+                status=str(raw_g.get("status", "pending")),
+                reward=raw_g.get("reward"),
+                source=str(raw_g.get("source", "runtime")),
+                source_atom_ids=tuple(raw_g.get("source_atom_ids") or ()),
+                scope_guard=tuple(raw_g.get("scope_guard") or ()),
+                verification_plan=tuple(raw_g.get("verification_plan") or ()),
+                materialization_protocol=tuple(raw_g.get("materialization_protocol") or ()),
+                outcome_evidence=tuple(raw_g.get("outcome_evidence") or ()),
+            )
+        else:
+            self.active_grounding = None
+        onset = payload.get("counterevidence_onset_step")
+        self._counterevidence_onset_step = int(onset) if onset is not None else None
+        self._retraction_latencies = [
+            int(x) for x in (payload.get("retraction_latencies") or ())
+        ]
+        self._last_error_signature = str(payload.get("last_error_signature") or "")
+        self.history = [
+            SplitAttractorStepResult(
+                step=int(row["step"]),
+                mode=row.get("mode", self.mode),
+                state=str(row.get("state", "TRACKING")),
+                gate=int(row.get("gate", 0)),
+                p_scores={str(k): float(v) for k, v in (row.get("p_scores") or {}).items()},
+                h_scores={str(k): float(v) for k, v in (row.get("h_scores") or {}).items()},
+                u_scores={str(k): float(v) for k, v in (row.get("u_scores") or {}).items()},
+                refractory={
+                    str(k): float(v) for k, v in (row.get("refractory") or {}).items()
+                },
+                active_abstract_id=row.get("active_abstract_id"),
+                previous_abstract_id=row.get("previous_abstract_id"),
+                active_grounding=None,
+                transition=str(row.get("transition", "stay_tracking")),
+                reason=str(row.get("reason", "")),
+                pfg_summary=dict(row.get("pfg_summary") or {}),
+            )
+            for row in (payload.get("history") or ())
+        ]
+
 
 class DiagnosticStateBuffer:
     """Retains the latest unresolved failure anchor alongside recent step observations.
@@ -671,3 +783,21 @@ class DiagnosticStateBuffer:
             )
         parts.extend(self.recent_observations)
         return "\n".join(parts)[-self.max_chars :]
+
+    def export_state(self) -> dict[str, Any]:
+        return {
+            "max_recent": self.max_recent,
+            "max_chars": self.max_chars,
+            "recent_observations": list(self.recent_observations),
+            "active_failure_anchor": self.active_failure_anchor,
+            "active_error_signature": self.active_error_signature,
+        }
+
+    def load_state(self, payload: dict[str, Any] | None) -> None:
+        if not payload:
+            return
+        self.recent_observations = [
+            str(x) for x in (payload.get("recent_observations") or ())
+        ][-self.max_recent :]
+        self.active_failure_anchor = str(payload.get("active_failure_anchor") or "")
+        self.active_error_signature = str(payload.get("active_error_signature") or "")

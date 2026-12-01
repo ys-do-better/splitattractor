@@ -554,18 +554,30 @@ class IndexedLTM:
             if current is None:
                 continue
             positive = set(current.positive_tasks)
+            weak_positive: set[str] = set()
             negative = set(current.negative_tasks)
             for record in evidence:
                 if record.status == "verified":
                     positive.add(record.task)
                     negative.discard(record.task)
-                elif record.status == "rejected" and record.task not in positive:
+                elif record.status == "weak_verified":
+                    if record.task not in negative:
+                        weak_positive.add(record.task)
+                elif record.status == "retracted":
+                    # A retracted schema explicitly misled an episode and must never
+                    # receive positive credit for that task, even if the episode passed later.
+                    positive.discard(record.task)
+                    weak_positive.discard(record.task)
                     negative.add(record.task)
+                elif record.status == "rejected" and record.task not in positive:
+                    weak_positive.discard(record.task)
+                    negative.add(record.task)
+            all_pos_count = len(positive | weak_positive)
             if len(positive) >= 3 and not negative:
                 status = "transferable"
-            elif len(positive) >= 2:
+            elif len(positive) >= 2 or (len(positive) >= 1 and all_pos_count >= 2 and not negative):
                 status = "validated"
-            elif len(positive) == 1:
+            elif all_pos_count >= 1:
                 status = "provisional"
             else:
                 status = "unverified"
@@ -1425,19 +1437,31 @@ class IndexedLTM:
             if record.outcome == "pass"
             for locus in record.causal_loci
         }
-        grounding_evidence: dict[str, tuple[int, int]] = {}
+        grounding_evidence: dict[str, tuple[int, int, int, int]] = {}
         for record in self.groundings:
-            verified, rejected = grounding_evidence.get(record.abstract_id, (0, 0))
+            verified, weak_verified, rejected, retracted = grounding_evidence.get(
+                record.abstract_id, (0, 0, 0, 0)
+            )
             if record.status == "verified":
                 verified += 1
+            elif record.status == "weak_verified":
+                weak_verified += 1
             elif record.status == "rejected":
                 rejected += 1
-            grounding_evidence[record.abstract_id] = (verified, rejected)
+            elif record.status == "retracted":
+                retracted += 1
+            grounding_evidence[record.abstract_id] = (
+                verified,
+                weak_verified,
+                rejected,
+                retracted,
+            )
 
         context_digest = hashlib.sha256(full_material.encode()).hexdigest()
         repository = repository_family(task_id)
         capability = bundle.audit["capability"]
         signals: list[CandidateSignal] = []
+        dormant_abstract_ids: list[str] = []
 
         for abstract in sorted(self.abstractions.values(), key=lambda a: a.abstract_id):
             support_tasks = {
@@ -1475,7 +1499,21 @@ class IndexedLTM:
                 if not cross_bench_allowed or abstract.status not in {"validated", "transferable"}:
                     continue
 
-            verified, rejected = grounding_evidence.get(abstract.abstract_id, (0, 0))
+            verified, weak_verified, rejected, retracted = grounding_evidence.get(
+                abstract.abstract_id, (0, 0, 0, 0)
+            )
+            effective_pos = float(verified) + 0.4 * float(weak_verified)
+            effective_neg = float(rejected) + 1.5 * float(retracted)
+            is_dormant = (
+                (retracted >= 2 and verified == 0)
+                or (effective_neg >= 3.0 and effective_pos < 0.5)
+            )
+            if use_v25 and is_dormant:
+                # Non-destructive runtime dormant view: keep immutable atoms intact
+                # in LTM for audit/reproducibility, while suppressing repeatedly
+                # retracted schemas from entering active V25 candidate competition.
+                dormant_abstract_ids.append(abstract.abstract_id)
+                continue
             cap_score = blended_affinities.get(abstract.capability, 0.0)
             live_cap_score = live_affinities.get(abstract.capability, 0.0) if live_text else 0.0
 
@@ -1561,7 +1599,7 @@ class IndexedLTM:
                 trigger_score = 0.0
 
             source_score = min(1.0, len(support_tasks) / 2.0)
-            feedback_score = (verified + 1.0) / (verified + rejected + 2.0)
+            feedback_score = (effective_pos + 1.0) / (effective_pos + effective_neg + 2.0)
             episodic_score = 0.0
             if has_verified_task_memory:
                 episodic_score = (
@@ -1790,8 +1828,14 @@ class IndexedLTM:
                     if has_verified_task_memory
                     else profile.max_residual_novel
                 )
+                credit_scale = (
+                    min(1.0, max(0.35, 0.5 + feedback_score))
+                    if effective_neg > 0.0
+                    else 1.0
+                )
                 residual_weight = min(
-                    base_residual, base_residual * (0.25 + 0.75 * source_match_score)
+                    base_residual,
+                    base_residual * (0.25 + 0.75 * source_match_score) * credit_scale,
                 )
                 local_weight = 1.0 - residual_weight
                 strategy_label = "split_attractor_lenient"
@@ -1845,7 +1889,8 @@ class IndexedLTM:
                 "source_situations": ",".join(sorted(support_tasks)),
                 "source_benchmarks": ",".join(sorted(support_benchmarks)) or "general",
                 "cross_benchmark_transfer": "true" if is_cross_benchmark else "false",
-                "counterevidence": str(rejected),
+                "counterevidence": str(rejected + retracted),
+                "retracted_count": str(retracted),
                 "module": f"{abstract.capability}/{abstract.causal_locus}",
                 "memory_strategy": strategy_label,
                 "authority": authority_label,
@@ -1915,6 +1960,8 @@ class IndexedLTM:
             "confirmed_failure": confirmed_failure,
             "error_signature": error_sig,
             "candidate_count": len(signals),
+            "dormant_skipped_count": len(dormant_abstract_ids),
+            "dormant_abstract_ids": dormant_abstract_ids,
         }
         return bundle, tuple(signals), pfg_summary
 
@@ -2046,7 +2093,7 @@ class IndexedLTM:
                 verified, rejected = grounding_evidence.get(record.abstract_id, (0, 0))
                 if record.status == "verified":
                     verified += 1
-                elif record.status == "rejected":
+                elif record.status in {"rejected", "retracted"}:
                     rejected += 1
                 grounding_evidence[record.abstract_id] = (verified, rejected)
         soft_scores: dict[str, dict[str, Any]] = {}

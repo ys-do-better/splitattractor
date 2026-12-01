@@ -424,33 +424,156 @@ def _provider_only_env(source: dict[str, str], api_key: str, base_url: str) -> d
     return child
 
 
+_DYNAMIC_SA_POLICIES = {
+    "split_attractor_v24",
+    "naive_latch_v24",
+    "split_attractor_v25_lenient",
+    "local_only_v25",
+    "v25_ablate_no_diag_gate",
+    "v25_ablate_no_prefilter",
+    "v25_ablate_no_downweight",
+}
+
+
 class DSHMemoryRuntime:
     """Host-side MetaCoRSI CLS memory and Deep RCA runtime for DeepSeek Harness."""
 
     def __init__(self, target, task, memory: Path, grounding: dict, evidence: str):
         self.target = target
+        self.ltm_policy = grounding.get(
+            "ltm_policy", target.config.get("ltm_policy", "modular_reverse_v23")
+        )
+        self.memory_strategy = grounding.get(
+            "memory_strategy", target.config.get("memory_strategy", "cls_dual_store")
+        )
+        self.benchmark = target.config.get("benchmark") or getattr(task, "benchmark", "")
+        self.allow_cross_benchmark = bool(
+            target.config.get("allow_cross_benchmark", False)
+        )
+        self.is_dynamic_sa = self.ltm_policy in _DYNAMIC_SA_POLICIES
         self.base = {
             "memory": str(memory),
             "question": task.question,
             "task_id": task.task_id,
+            "ltm_policy": self.ltm_policy,
+            "memory_strategy": self.memory_strategy,
+            "benchmark": self.benchmark,
+            "allow_cross_benchmark": self.allow_cross_benchmark,
+            "max_steps": target.config.get("max_turns", 24),
         }
         self.grounding = grounding
         self.evidence = evidence
         self.rca: list[dict] = []
         self.focused_success = False
+        self.wm_state = grounding.get("wm_state")
+        self.active_slot = grounding.get("slot_text", "")
+        self.pending_retraction_notice = grounding.get("retraction_notice", "")
+        self.grounding_history: list[dict] = (
+            [grounding["step_result"]] if grounding.get("step_result") else []
+        )
+        self.split_attractor_metrics = grounding.get("split_attractor_metrics")
+        self.active_groundings: list[dict] = list(grounding.get("groundings") or ())
+        self._recent_observations: list[str] = []
+        self._active_failure_anchor = ""
+        self._edited_since_latch = False
+        self._stagnation_steps = 0
         self.injection_bytes = len(self.prompt_context().encode("utf-8"))
 
     def prompt_context(self) -> str:
+        base_prompt = (
+            self.grounding.get("base_bundle_prompt")
+            if self.is_dynamic_sa
+            else self.grounding.get("prompt")
+        ) or ""
         return "\n\n".join(
             filter(
                 None,
                 (
                     self.grounding.get("k7_context"),
-                    (self.grounding.get("prompt") or "").strip(),
+                    base_prompt.strip(),
+                    self.active_slot if self.is_dynamic_sa else "",
                     "\n".join(self.grounding.get("processor_policy", ())),
                 ),
             )
         )
+
+    async def step_observation(
+        self,
+        commands: list[str],
+        return_codes: list[int],
+        observation: str,
+        *,
+        test_passed: bool = False,
+        test_failed: bool = False,
+        edited: bool = False,
+    ) -> str:
+        """Advance V24/V25 Split-Attractor WM after a hosted DSH turn."""
+        if not self.is_dynamic_sa:
+            return ""
+        gate_active = bool(self.wm_state and int(self.wm_state.get("gate", 0)) == 1)
+        if edited and gate_active:
+            self._edited_since_latch = True
+        any_failed = any(code != 0 for code in return_codes)
+        ordinary_failure = any_failed and not test_failed
+        explicit_counter = bool(
+            gate_active and (self._edited_since_latch or edited) and test_failed
+        )
+        if test_passed:
+            self._stagnation_steps = 0
+            self._active_failure_anchor = ""
+        elif explicit_counter or (test_failed and gate_active):
+            self._stagnation_steps += 1
+
+        tagged = (
+            "METACORSI_CONFIRMED_FAILURE_EVIDENCE\n" + observation
+            if test_failed
+            else observation
+        )
+        clipped = tagged[-10000:]
+        self._recent_observations.append(clipped)
+        if len(self._recent_observations) > 2:
+            self._recent_observations = self._recent_observations[-2:]
+        if test_failed or any_failed:
+            self._active_failure_anchor = clipped[-6000:]
+
+        parts = []
+        joined_recent = "\n".join(self._recent_observations)
+        if self._active_failure_anchor and self._active_failure_anchor not in joined_recent:
+            parts.append("METACORSI_UNRESOLVED_FAILURE_ANCHOR\n" + self._active_failure_anchor)
+        parts.extend(self._recent_observations)
+        live_window = "\n".join(parts)[-16000:]
+
+        step_payload = await self.target.native(
+            "step_wm",
+            {
+                **self.base,
+                "evidence": live_window,
+                "has_live_evidence": bool(live_window.strip()),
+                "wm_state": self.wm_state,
+                "explicit_counterevidence": explicit_counter,
+                "stagnation_steps": self._stagnation_steps,
+                "ordinary_command_failure": ordinary_failure,
+            },
+        )
+        self.wm_state = step_payload.get("wm_state")
+        self.active_slot = step_payload.get("slot_text", "")
+        step_res = step_payload.get("step_result") or {}
+        self.grounding_history.append(step_res)
+        self.split_attractor_metrics = step_payload.get("split_attractor_metrics")
+        transition = step_res.get("transition")
+        if transition in {"disinhibitory_write", "reinhibitory_erase"}:
+            self._edited_since_latch = False
+            self._stagnation_steps = 0
+        if step_payload.get("groundings"):
+            self.active_groundings = list(step_payload["groundings"])
+        elif transition == "reinhibitory_erase":
+            self.active_groundings = []
+
+        if transition in {"disinhibitory_write", "attractor_switch"} and self.active_slot:
+            return "\n\n" + self.active_slot
+        if transition == "reinhibitory_erase" and step_payload.get("retraction_notice"):
+            return "\n\n" + step_payload["retraction_notice"]
+        return ""
 
     async def analyze_failure(self, step: int, command: str, code: int, observation: str) -> dict:
         diagnosis = await self.target.native(
@@ -467,17 +590,17 @@ class DSHMemoryRuntime:
     def receipt(self) -> dict:
         return {
             "type": "MetaCoRSIMemory",
-            "strategy": self.grounding.get(
-                "memory_strategy",
-                self.target.config.get("memory_strategy", "cls_dual_store"),
-            ),
-            "policy": self.grounding.get(
-                "ltm_policy",
-                self.target.config.get("ltm_policy", "modular_reverse_v23"),
-            ),
+            "strategy": self.memory_strategy,
+            "policy": self.ltm_policy,
+            "benchmark": self.benchmark,
             "version": self.grounding["version"],
-            "groundings": self.grounding["groundings"],
-            "split_attractor_metrics": self.grounding.get("split_attractor_metrics"),
+            "groundings": (
+                self.active_groundings
+                if self.is_dynamic_sa
+                else self.grounding["groundings"]
+            ),
+            "grounding_history": self.grounding_history,
+            "split_attractor_metrics": self.split_attractor_metrics,
             "initial_evidence": self.evidence,
             "initial_retrieval": self.grounding["prompt"],
             "working_memory": self.grounding.get("working_memory"),
@@ -626,23 +749,39 @@ class DeepSeekHarness(Agent):
             return None
         snap_cfg = _load_snapshot_config(directory)
         mem_cfg = snap_cfg.get("memory") or {}
-        grounding = await self.native(
-            "ground",
-            {
-                "memory": str(memory),
-                "task_id": task.task_id,
-                "question": task.question,
-                "evidence": evidence,
-                "ltm_policy": self.config.get(
-                    "ltm_policy", mem_cfg.get("ltm_policy", "modular_reverse_v23")
-                ),
-                "memory_strategy": self.config.get(
-                    "memory_strategy", mem_cfg.get("memory_strategy", "cls_dual_store")
-                ),
-                "benchmark": self.config.get("benchmark") or getattr(task, "benchmark", ""),
-                "allow_cross_benchmark": bool(self.config.get("allow_cross_benchmark", False)),
-            },
+        ltm_policy = self.config.get(
+            "ltm_policy", mem_cfg.get("ltm_policy", "modular_reverse_v23")
         )
+        payload = {
+            "memory": str(memory),
+            "task_id": task.task_id,
+            "question": task.question,
+            "ltm_policy": ltm_policy,
+            "memory_strategy": self.config.get(
+                "memory_strategy", mem_cfg.get("memory_strategy", "cls_dual_store")
+            ),
+            "benchmark": self.config.get("benchmark") or getattr(task, "benchmark", ""),
+            "allow_cross_benchmark": bool(self.config.get("allow_cross_benchmark", False)),
+            "max_steps": self.config.get("max_turns", 24),
+        }
+        if ltm_policy in _DYNAMIC_SA_POLICIES:
+            grounding = await self.native(
+                "step_wm",
+                {
+                    **payload,
+                    "evidence": "",
+                    "has_live_evidence": False,
+                    "include_context": True,
+                },
+            )
+        else:
+            grounding = await self.native(
+                "ground",
+                {
+                    **payload,
+                    "evidence": evidence,
+                },
+            )
         return DSHMemoryRuntime(self, task, memory, grounding, evidence)
 
     async def _run(self, prompt: str, working_dir: Path | None = None) -> Trajectory:

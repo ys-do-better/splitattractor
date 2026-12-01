@@ -19,14 +19,55 @@ _FOCUSED = re.compile(
     r"tox|unittest|make\s+(?:\w*test\w*))\b"
 )
 
+_EDIT_CMD = re.compile(
+    r"(?:\bgit\s+apply\b|\bsed\s+-i\b|\bpython3?\s+-c\b.*(?:write_text|open\s*\(|replace)|"
+    r"\bcat\s+<<|\bprintf\b.*>\s*\S+|\bpatch\b)",
+    re.I | re.S,
+)
+
+_DYNAMIC_SA_POLICIES = {
+    "split_attractor_v24",
+    "naive_latch_v24",
+    "split_attractor_v25_lenient",
+    "local_only_v25",
+    "v25_ablate_no_diag_gate",
+    "v25_ablate_no_prefilter",
+    "v25_ablate_no_downweight",
+}
+
+_GENERIC_DIAGNOSTIC_SIGNAL = re.compile(
+    r"(?:Traceback \(most recent call last\):|AssertionError\b|APIError\b|ValidationError\b|"
+    r"PermissionError\b|status_code\s*[:=]\s*[45]\d\d|\bHTTP\s+[45]\d\d\b|"
+    r"Permission denied|command not found|No such file or directory|"
+    r"no results found|0 results|conflicting evidence|ambiguous entity|needs disambiguation|"
+    r"Nothing happens|Invalid action|is closed|is locked|FAILED\b|FAIL:|panic:)",
+    re.I,
+)
+
 
 class MemoryRuntime:
     def __init__(self, target, task, memory, grounding, evidence):
         self.target = target
+        self.ltm_policy = grounding.get(
+            "ltm_policy", target.config.get("ltm_policy", "modular_reverse_v23")
+        )
+        self.memory_strategy = grounding.get(
+            "memory_strategy", target.config.get("memory_strategy", "cls_dual_store")
+        )
+        self.benchmark = target.config.get("benchmark") or getattr(task, "benchmark", "")
+        self.allow_cross_benchmark = bool(
+            target.config.get("allow_cross_benchmark", False)
+        )
+        self.is_dynamic_sa = self.ltm_policy in _DYNAMIC_SA_POLICIES
         self.base = {
             "memory": str(memory),
             "question": task.question,
             "task_id": task.task_id,
+            "ltm_policy": self.ltm_policy,
+            "memory_strategy": self.memory_strategy,
+            "benchmark": self.benchmark,
+            "allow_cross_benchmark": self.allow_cross_benchmark,
+            "max_steps": target.config.get("max_turns", 30),
         }
         self.grounding = grounding
         self.evidence = evidence
@@ -34,9 +75,41 @@ class MemoryRuntime:
         self.focused_success = False
         self.system = None
         self.injection_bytes = 0
-        self.middleware = Middleware(
-            name="metacorsi_v23", before_llm=self.before_llm, after_tool=self.after_tool
+
+        # Dynamic Split-Attractor Mutable Working-Memory Slot state
+        self.wm_state = grounding.get("wm_state")
+        self.base_bundle_prompt = grounding.get(
+            "base_bundle_prompt", grounding.get("prompt", "")
         )
+        self.active_slot = grounding.get("slot_text", "")
+        self.pending_retraction_notice = grounding.get("retraction_notice", "")
+        self.grounding_history = (
+            [grounding["step_result"]] if grounding.get("step_result") else []
+        )
+        self.split_attractor_metrics = grounding.get("split_attractor_metrics")
+        self.active_groundings = list(grounding.get("groundings") or ())
+        self._recent_observations = []
+        self._active_failure_anchor = ""
+        self._edited_since_latch = False
+        self._stagnation_steps = 0
+
+        self.middleware = Middleware(
+            name=(
+                "metacorsi_v25_dynamic"
+                if self.is_dynamic_sa
+                else "metacorsi_v23"
+            ),
+            before_llm=self.before_llm,
+            after_tool=self.after_tool,
+        )
+
+    def _render_diagnostic_window(self) -> str:
+        parts = []
+        joined_recent = "\n".join(self._recent_observations)
+        if self._active_failure_anchor and self._active_failure_anchor not in joined_recent:
+            parts.append("METACORSI_UNRESOLVED_FAILURE_ANCHOR\n" + self._active_failure_anchor)
+        parts.extend(self._recent_observations)
+        return "\n".join(parts)[-16000:]
 
     async def before_llm(self, messages, ctx):
         if self.system is None:
@@ -52,16 +125,36 @@ class MemoryRuntime:
             stage = "VERIFY. Run a focused test and fix observed boundaries."
         else:
             stage = "CLOSE. Finish integration, run decisive tests and commit according to the task."
-        memory = "\n\n".join(
-            filter(
-                None,
-                (
-                    self.grounding.get("k7_context"),
-                    self.grounding["prompt"].strip(),
-                    "\n".join(self.grounding.get("processor_policy", ())),
-                ),
+
+        if self.is_dynamic_sa:
+            # Mutable Working-Memory Slot: overwrite/clear in-place on every turn so
+            # retracted hypotheses are physically removed from the system message.
+            slot_sections = [self.active_slot] if self.active_slot else []
+            if self.pending_retraction_notice:
+                slot_sections.append(self.pending_retraction_notice)
+                self.pending_retraction_notice = ""
+            memory = "\n\n".join(
+                filter(
+                    None,
+                    (
+                        self.grounding.get("k7_context"),
+                        self.base_bundle_prompt.strip(),
+                        *slot_sections,
+                        "\n".join(self.grounding.get("processor_policy", ())),
+                    ),
+                )
             )
-        )
+        else:
+            memory = "\n\n".join(
+                filter(
+                    None,
+                    (
+                        self.grounding.get("k7_context"),
+                        self.grounding["prompt"].strip(),
+                        "\n".join(self.grounding.get("processor_policy", ())),
+                    ),
+                )
+            )
         self.injection_bytes = len(memory.encode("utf-8"))
         messages[0] = {
             "role": "system",
@@ -71,52 +164,139 @@ class MemoryRuntime:
         return messages
 
     async def after_tool(self, name, args, result, ctx):
-        if name != "shell":
-            return None
-        try:
-            observation = json.loads(result)
-        except (ValueError, TypeError):
-            return None
-        code = observation.get("exit_code")
-        command = args.get("command", "")
-        if code == 0 and _FOCUSED.search(command):
+        text_result = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
+        observation = None
+        if name == "shell":
+            try:
+                observation = json.loads(text_result)
+            except (ValueError, TypeError):
+                observation = None
+
+        code = observation.get("exit_code") if isinstance(observation, dict) else None
+        command = (args or {}).get("command", "") if isinstance(args, dict) else ""
+        is_test_cmd = bool(command and _FOCUSED.search(command))
+        test_passed = bool(code == 0 and is_test_cmd)
+        test_failed = bool(isinstance(code, int) and code != 0 and is_test_cmd)
+        edited = bool(
+            (command and _EDIT_CMD.search(command))
+            or name in {"edit", "write", "write_file", "edit_file", "apply_patch"}
+        )
+
+        if test_passed:
             self.focused_success = True
             ctx.max_turns = self.target.config.get("max_turns", 30)
-        if type(code) is not int or code == 0:
-            return {
-                "metadata": {
-                    "exit_code": code,
-                    "timed_out": observation.get("timed_out"),
+
+        hook_return = None
+        rca_text = ""
+        if name == "shell" and isinstance(observation, dict):
+            if type(code) is not int or code == 0:
+                hook_return = {
+                    "metadata": {
+                        "exit_code": code,
+                        "timed_out": observation.get("timed_out"),
+                    }
                 }
-            }
-        diagnosis = await self.target.native(
-            "analyze",
-            {
-                **self.base,
-                "command": command,
-                "observation": result,
-            },
-        )
-        self.rca.append({"turn": ctx.turn, "exit_code": code, "diagnosis": diagnosis})
-        return {
-            "metadata": {"exit_code": code, "root_step": diagnosis["root_step"]},
-            "result": result + "\nMetaCoRSI RCA: " + diagnosis["explanation"],
-        }
+            else:
+                diagnosis = await self.target.native(
+                    "analyze",
+                    {
+                        **self.base,
+                        "command": command,
+                        "observation": text_result,
+                    },
+                )
+                self.rca.append({"turn": ctx.turn, "exit_code": code, "diagnosis": diagnosis})
+                rca_text = "\nMETACORSI RCA: " + str(diagnosis.get("explanation") or "")
+                hook_return = {
+                    "metadata": {"exit_code": code, "root_step": diagnosis["root_step"]},
+                    "result": text_result + "\nMetaCoRSI RCA: " + diagnosis["explanation"],
+                }
+
+        if self.is_dynamic_sa:
+            gate_active = bool(self.wm_state and int(self.wm_state.get("gate", 0)) == 1)
+            if edited and gate_active:
+                self._edited_since_latch = True
+            body = (
+                str(observation.get("output") or text_result)
+                if isinstance(observation, dict)
+                else text_result
+            )
+            has_generic_diag = bool(_GENERIC_DIAGNOSTIC_SIGNAL.search(body))
+            is_diag_failure = bool(
+                test_failed or (isinstance(code, int) and code != 0) or has_generic_diag
+            )
+            explicit_counter = bool(
+                gate_active
+                and (self._edited_since_latch or edited)
+                and (test_failed or (name != "shell" and has_generic_diag))
+            )
+            ordinary_failure = bool(
+                isinstance(code, int) and code != 0 and not test_failed
+            )
+            if test_passed:
+                self._stagnation_steps = 0
+                self._active_failure_anchor = ""
+            elif explicit_counter or (is_diag_failure and gate_active):
+                self._stagnation_steps += 1
+
+            obs_entry = f"[tool={name}] {command}\n{body}{rca_text}".strip()
+            if test_failed:
+                obs_entry = "METACORSI_CONFIRMED_FAILURE_EVIDENCE\n" + obs_entry
+            clipped = obs_entry[-10000:]
+            self._recent_observations.append(clipped)
+            if len(self._recent_observations) > 2:
+                self._recent_observations = self._recent_observations[-2:]
+            if is_diag_failure:
+                self._active_failure_anchor = clipped[-6000:]
+
+            live_window = self._render_diagnostic_window()
+            step_payload = await self.target.native(
+                "step_wm",
+                {
+                    **self.base,
+                    "evidence": live_window,
+                    "has_live_evidence": bool(live_window.strip()),
+                    "wm_state": self.wm_state,
+                    "explicit_counterevidence": explicit_counter,
+                    "stagnation_steps": self._stagnation_steps,
+                    "ordinary_command_failure": ordinary_failure,
+                },
+            )
+            self.wm_state = step_payload.get("wm_state")
+            self.active_slot = step_payload.get("slot_text", "")
+            if step_payload.get("retraction_notice"):
+                self.pending_retraction_notice = step_payload["retraction_notice"]
+            step_res = step_payload.get("step_result") or {}
+            self.grounding_history.append(step_res)
+            self.split_attractor_metrics = step_payload.get("split_attractor_metrics")
+            transition = step_res.get("transition")
+            if transition == "disinhibitory_write":
+                self._edited_since_latch = False
+                self._stagnation_steps = 0
+            elif transition == "reinhibitory_erase":
+                self._edited_since_latch = False
+                self._stagnation_steps = 0
+            if step_payload.get("groundings"):
+                self.active_groundings = list(step_payload["groundings"])
+            elif transition == "reinhibitory_erase":
+                self.active_groundings = []
+
+        return hook_return
 
     def receipt(self):
         return {
             "type": "MetaCoRSIMemory",
-            "strategy": self.grounding.get(
-                "memory_strategy",
-                self.target.config.get("memory_strategy", "cls_dual_store"),
-            ),
-            "policy": self.grounding.get(
-                "ltm_policy",
-                self.target.config.get("ltm_policy", "modular_reverse_v23"),
-            ),
+            "strategy": self.memory_strategy,
+            "policy": self.ltm_policy,
+            "benchmark": self.benchmark,
             "version": self.grounding["version"],
-            "groundings": self.grounding["groundings"],
-            "split_attractor_metrics": self.grounding.get("split_attractor_metrics"),
+            "groundings": (
+                self.active_groundings
+                if self.is_dynamic_sa
+                else self.grounding["groundings"]
+            ),
+            "grounding_history": self.grounding_history,
+            "split_attractor_metrics": self.split_attractor_metrics,
             "initial_evidence": self.evidence,
             "initial_retrieval": self.grounding["prompt"],
             "working_memory": self.grounding.get("working_memory"),
@@ -222,17 +402,33 @@ class MetaCoRSIMiniAgent(MiniAgent):
             {"command": "pwd && find . -maxdepth 2 -type f | head -80"}, None
         )
         evidence = json.loads(output)["output"]
-        grounding = await self.native(
-            "ground",
-            {
-                "memory": str(memory),
-                "task_id": task.task_id,
-                "question": task.question,
-                "evidence": evidence,
-                "ltm_policy": self.config.get("ltm_policy", "modular_reverse_v23"),
-                "memory_strategy": self.config.get("memory_strategy", "cls_dual_store"),
-                "benchmark": self.config.get("benchmark") or getattr(task, "benchmark", ""),
-                "allow_cross_benchmark": bool(self.config.get("allow_cross_benchmark", False)),
-            },
-        )
+        ltm_policy = self.config.get("ltm_policy", "modular_reverse_v23")
+        payload = {
+            "memory": str(memory),
+            "task_id": task.task_id,
+            "question": task.question,
+            "ltm_policy": ltm_policy,
+            "memory_strategy": self.config.get("memory_strategy", "cls_dual_store"),
+            "benchmark": self.config.get("benchmark") or getattr(task, "benchmark", ""),
+            "allow_cross_benchmark": bool(self.config.get("allow_cross_benchmark", False)),
+            "max_steps": self.config.get("max_turns", 30),
+        }
+        if ltm_policy in _DYNAMIC_SA_POLICIES:
+            grounding = await self.native(
+                "step_wm",
+                {
+                    **payload,
+                    "evidence": "",
+                    "has_live_evidence": False,
+                    "include_context": True,
+                },
+            )
+        else:
+            grounding = await self.native(
+                "ground",
+                {
+                    **payload,
+                    "evidence": evidence,
+                },
+            )
         return MemoryRuntime(self, task, memory, grounding, evidence)

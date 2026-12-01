@@ -33,6 +33,7 @@ class VerifiedEpisode:
     protocol_retries: int = 0
     observed_at: float = 0.0
     groundings: tuple[dict, ...] = ()
+    grounding_history: tuple[dict, ...] = ()
     execution_trace: str = ""
     implementation_blueprint: str = ""
 
@@ -178,6 +179,7 @@ def _episode(result_path: Path) -> VerifiedEpisode | None:
         _compact(final_analysis), patch, str(trial), _failed_tests(trial), len(history),
         max(0, raw_calls - len(history)), result_path.stat().st_mtime,
         tuple(item for item in (bridge.get("grounding") or ()) if isinstance(item, dict)),
+        tuple(item for item in (bridge.get("grounding_history") or ()) if isinstance(item, dict)),
         _execution_trace(history),
         _patch_blueprint(patch),
     )
@@ -284,6 +286,113 @@ def distill_episode(ep: VerifiedEpisode) -> tuple[KnowledgeAtom, ...]:
     return tuple(atoms)
 
 
+def _classify_step_grounding_credits(
+    ep: VerifiedEpisode,
+) -> list[tuple[dict, str, str]]:
+    """Compute step-level credit status for every grounding activated in an episode.
+
+    Prevents 'free-riding' where a schema that misled the agent and was retracted
+    via reinhibitory_erase still receives positive credit because the agent later
+    solved the task on its own.
+
+    Returns a list of (raw_grounding_dict, status, credit_reason) tuples:
+    - 'retracted': retracted mid-episode via reinhibitory_erase (negative credit even if reward == 1)
+    - 'verified': latched and corroborated by post-latch progress or final latch in passing episode
+    - 'weak_verified': latched in passing episode without observed post-latch corroboration
+    - 'rejected': latched in failing episode without retraction
+    Unactivated schemas (gate == 0 throughout) are excluded so they are never penalized.
+    """
+    dynamic_history = [
+        row
+        for row in ep.grounding_history
+        if isinstance(row, dict) and ("transition" in row or "gate" in row)
+    ]
+    if not dynamic_history:
+        # Backward-compatible fallback for static V23/V20/V21 episodes without step history.
+        default_status = "verified" if ep.reward == 1 else "rejected"
+        return [
+            (raw, default_status, "episode_outcome_fallback")
+            for raw in ep.groundings
+            if isinstance(raw, dict)
+        ]
+
+    # Collect every grounding record that actually opened the gate (gate == 1)
+    # and track step-level lifecycle events per abstract_id.
+    records_by_gid: dict[str, dict] = {}
+    activated_ids: set[str] = set()
+    retracted_ids: set[str] = set()
+    corroborated_ids: set[str] = set()
+    latch_steps: dict[str, list[int]] = {}
+
+    for idx, row in enumerate(dynamic_history):
+        transition = str(row.get("transition") or "")
+        gate = int(row.get("gate") or 0)
+        active_id = row.get("active_abstract_id")
+        prev_id = row.get("previous_abstract_id")
+
+        if transition == "reinhibitory_erase" and prev_id:
+            retracted_ids.add(str(prev_id))
+
+        if gate == 1 and active_id:
+            aid = str(active_id)
+            activated_ids.add(aid)
+            latch_steps.setdefault(aid, []).append(idx)
+            for g in row.get("grounding") or ():
+                if isinstance(g, dict) and g.get("grounding_id"):
+                    records_by_gid[str(g["grounding_id"])] = g
+
+    # Also capture final active groundings reported in ep.groundings if activated
+    for g in ep.groundings:
+        if isinstance(g, dict) and g.get("grounding_id"):
+            aid = str(g.get("abstract_id") or "")
+            if aid in activated_ids or aid in retracted_ids:
+                records_by_gid.setdefault(str(g["grounding_id"]), g)
+
+    # Check post-latch corroboration: within 1..3 steps after latching, did the
+    # error signature change or diagnostic failure clear while the schema stayed active?
+    for aid, indices in latch_steps.items():
+        if aid in retracted_ids:
+            continue
+        first_idx = indices[0]
+        window = dynamic_history[first_idx + 1 : first_idx + 4]
+        for nxt in window:
+            pfg = nxt.get("pfg") or {}
+            sig_changed = bool(pfg.get("error_signature_changed"))
+            diag_cleared = (
+                pfg.get("has_diagnostic_evidence") is False
+                and pfg.get("confirmed_failure") is False
+            )
+            if sig_changed or diag_cleared:
+                corroborated_ids.add(aid)
+                break
+
+    classified: list[tuple[dict, str, str]] = []
+    for gid in sorted(records_by_gid):
+        raw = records_by_gid[gid]
+        aid = str(raw.get("abstract_id") or "")
+        if aid in retracted_ids:
+            classified.append(
+                (raw, "retracted", "reinhibitory_erase_retracted_mid_episode")
+            )
+        elif aid not in activated_ids:
+            # Never opened the gate: neither reward nor penalize.
+            continue
+        elif ep.reward == 1:
+            if aid in corroborated_ids:
+                classified.append(
+                    (raw, "verified", "latched_with_post_latch_progress_and_pass")
+                )
+            else:
+                classified.append(
+                    (raw, "weak_verified", "latched_until_pass_without_step_corroboration")
+                )
+        else:
+            classified.append(
+                (raw, "rejected", "latched_in_failing_episode")
+            )
+    return classified
+
+
 def _merge_grounding_history(store_path: Path, store: VersionedKnowledgeStore,
                              episodes: tuple[VerifiedEpisode, ...]) -> tuple[GroundingRecord, ...]:
     root = store_path.parent / "ltm"
@@ -295,7 +404,7 @@ def _merge_grounding_history(store_path: Path, store: VersionedKnowledgeStore,
             existing = ()
     by_id = {item.grounding_id: item for item in existing}
     for ep in episodes:
-        for raw in ep.groundings:
+        for raw, credit_status, credit_reason in _classify_step_grounding_credits(ep):
             try:
                 grounding_id = str(raw["grounding_id"])
                 item = GroundingRecord(
@@ -308,7 +417,7 @@ def _merge_grounding_history(store_path: Path, store: VersionedKnowledgeStore,
                     activation_evidence=tuple(raw.get("activation_evidence") or ()),
                     bindings={str(k): str(v) for k, v in (raw.get("bindings") or {}).items()},
                     instantiated_action=tuple(raw.get("instantiated_action") or ()),
-                    status="verified" if ep.reward == 1 else "rejected",
+                    status=credit_status,
                     reward=ep.reward,
                     source=ep.source,
                     source_atom_ids=tuple(raw.get("source_atom_ids") or ()),
@@ -317,7 +426,7 @@ def _merge_grounding_history(store_path: Path, store: VersionedKnowledgeStore,
                     materialization_protocol=tuple(raw.get("materialization_protocol") or ()),
                     outcome_evidence=(
                         f"reward={ep.reward:g}; F2P={ep.f2p_passed}/{ep.f2p_total}; "
-                        f"P2P={ep.p2p_passed}/{ep.p2p_total}",
+                        f"P2P={ep.p2p_passed}/{ep.p2p_total}; credit={credit_status}:{credit_reason}",
                         *ep.failed_tests[:3],
                     ),
                 )

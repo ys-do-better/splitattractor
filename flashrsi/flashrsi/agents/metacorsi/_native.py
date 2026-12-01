@@ -465,12 +465,81 @@ def memory_operation(operation, data):
         control_mode="rca_only",
         knowledge_path=memory / "current.json",
         benchmark=data.get("benchmark") or None,
+        max_steps=int(data["max_steps"]) if data.get("max_steps") else None,
         allow_cross_benchmark=(
             bool(data["allow_cross_benchmark"])
             if "allow_cross_benchmark" in data
             else None
         ),
     )
+    if operation == "step_wm":
+        from metacorsi.knowledge.indexed_ltm import (
+            render_grounded_application,
+            render_split_attractor_directive,
+        )
+
+        if data.get("wm_state"):
+            brain.split_attractor.load_state(data["wm_state"])
+        task_id = data["task_id"].removeprefix("datacurve/")
+        evidence = str(data.get("evidence") or "")
+        has_live = (
+            bool(data["has_live_evidence"])
+            if "has_live_evidence" in data and data["has_live_evidence"] is not None
+            else bool(evidence.strip())
+        )
+        rendered, step_res = brain.step_working_memory(
+            data["question"],
+            task_id=task_id,
+            repository_evidence=evidence,
+            has_live_evidence=has_live,
+            explicit_counterevidence=bool(data.get("explicit_counterevidence", False)),
+            stagnation_steps=int(data.get("stagnation_steps", 0)),
+            ordinary_command_failure=bool(data.get("ordinary_command_failure", False)),
+            benchmark=data.get("benchmark") or None,
+        )
+        bundle = brain.indexed_ltm.retrieve(
+            task_id=task_id,
+            task_text=data["question"],
+            repository_evidence=evidence,
+            policy=brain.ltm_policy,
+        )
+        base_bundle_prompt = render_grounded_application(bundle, (), brain.ltm_policy)
+        slot_text = ""
+        retraction_notice = ""
+        if step_res.gate == 1 and step_res.active_grounding is not None:
+            slot_text = render_split_attractor_directive(
+                bundle, step_res, brain.ltm_policy
+            ).strip()
+        elif step_res.transition == "reinhibitory_erase":
+            retraction_notice = render_split_attractor_directive(
+                bundle, step_res, brain.ltm_policy
+            ).strip()
+
+        payload = {
+            "prompt": rendered,
+            "base_bundle_prompt": base_bundle_prompt,
+            "slot_text": slot_text,
+            "retraction_notice": retraction_notice,
+            "step_result": step_res.json(),
+            "wm_state": brain.split_attractor.export_state(),
+            "split_attractor_metrics": brain.split_attractor.metrics(),
+            "groundings": brain.grounding_receipt(),
+            "ltm_policy": brain.ltm_policy,
+            "memory_strategy": os.environ.get("METACORSI_MEMORY_STRATEGY", "cls_dual_store"),
+            "version": brain.ltm.active.version,
+        }
+        if step_res.step == 1 or data.get("include_context"):
+            generated = brain.generate_agent("dsh", task_id, data["question"])
+            payload.update(
+                {
+                    "k7_context": brain.skill_router.prompt(
+                        data["question"], include_validation=False
+                    ),
+                    "working_memory": generated.working_memory.receipt(),
+                    "processor_policy": generated.processor_policy,
+                }
+            )
+        return payload
     if operation == "ground":
         # The native store uses the unqualified task slug for episodic retrieval.
         task_id = data["task_id"].removeprefix("datacurve/")
@@ -508,7 +577,7 @@ def memory_operation(operation, data):
 
 
 def main(operation, data):
-    if operation in {"seed", "normalize_seed", "inspect", "ground", "analyze"}:
+    if operation in {"seed", "normalize_seed", "inspect", "ground", "step_wm", "analyze"}:
         return memory_operation(operation, data)
     if operation in {"check", "run"} and not version("harbor").startswith(
         ("0.23.", "0.24.")

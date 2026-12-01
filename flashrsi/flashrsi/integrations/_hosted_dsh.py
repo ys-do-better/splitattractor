@@ -444,6 +444,7 @@ class HostedDSHBridge(BaseAgent):
             completed = False
             final_analysis = ""
 
+            knowledge_update = ""
             for step in range(1, hard_max + 1):
                 if step > max_steps:
                     if extension_steps > 0 and _successful_test_seen(history):
@@ -475,6 +476,7 @@ class HostedDSHBridge(BaseAgent):
                         f"{observation[-16000:]}\n\n"
                         "RUNTIME ACTION SUMMARY:\n"
                         f"{json.dumps(history[-5:], ensure_ascii=False)}"
+                        f"{knowledge_update}"
                     )
                 else:
                     guidance_sections = "\n\n".join(
@@ -593,6 +595,35 @@ class HostedDSHBridge(BaseAgent):
                     observation += "\n\nMETACORSI RCA DIRECTIVE:\n" + json.dumps(
                         rca_record, ensure_ascii=False
                     )
+                if memory_rt is not None and getattr(memory_rt, "is_dynamic_sa", False):
+                    step_test_passed = any(
+                        code == 0 and bool(_TEST_PROBE.search(c))
+                        for c, code in zip(commands, return_codes)
+                    )
+                    step_test_failed = any(
+                        code != 0 and bool(_TEST_PROBE.search(c))
+                        for c, code in zip(commands, return_codes)
+                    )
+                    step_edited = any(
+                        bool(
+                            re.search(
+                                r"(?:\bgit\s+apply\b|\bsed\s+-i\b|\bpython3?\s+-c\b.*(?:write_text|open\s*\(|replace)|\bcat\s+<<|\bprintf\b.*>\s*\S+|\bpatch\b)",
+                                c,
+                                re.I | re.S,
+                            )
+                        )
+                        for c in commands
+                    )
+                    knowledge_update = await memory_rt.step_observation(
+                        commands,
+                        return_codes,
+                        observation,
+                        test_passed=step_test_passed,
+                        test_failed=step_test_failed,
+                        edited=step_edited,
+                    )
+                else:
+                    knowledge_update = ""
 
                 final_analysis = str(action.get("analysis") or "")
                 step_record = {

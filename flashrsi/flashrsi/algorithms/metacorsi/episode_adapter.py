@@ -68,5 +68,6 @@ def verified_episode(trajectory, snapshot_id):
         "observed_at": result.stat().st_mtime,
         "steps": trajectory.usage.get("turns", 0),
         "groundings": list(runtime.get("groundings", [])),
+        "grounding_history": list(runtime.get("grounding_history", [])),
         "final_analysis": trajectory.output,
     }
