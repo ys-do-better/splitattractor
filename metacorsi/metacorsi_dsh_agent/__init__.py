@@ -25,6 +25,8 @@ except ModuleNotFoundError:  # pragma: no cover - allow offline unit testing wit
 
 from metacorsi.brain import MetaCoRSIBrain
 from metacorsi.contracts import FailureEvidence
+from metacorsi.knowledge.indexed_ltm import _SPLIT_ATTRACTOR_RUNTIME_POLICIES
+from metacorsi.knowledge.split_attractor import DiagnosticStateBuffer
 
 
 _TEST_PROBE = re.compile(
@@ -508,9 +510,11 @@ class AgentHarness(BaseAgent):
             "METACORSI_CONTROL_MODE", "rca_with_regression_gates"
         )
         knowledge_path = os.environ.get("METACORSI_KNOWLEDGE_STORE")
+        base_steps = int(os.environ.get("METACORSI_DSH_MAX_STEPS", "24"))
         brain = MetaCoRSIBrain(
             control_mode=control_mode,
             knowledge_path=Path(knowledge_path) if knowledge_path else None,
+            max_steps=base_steps,
         )
         generated = brain.generate_agent("dsh", self.session_id or "deepswe", instruction)
         k7_context = brain.skill_router.prompt(
@@ -520,11 +524,7 @@ class AgentHarness(BaseAgent):
         candidate_seed = await self._resume_candidate(environment)
         initial = await environment.exec("pwd && find . -maxdepth 2 -type f | head -80", timeout_sec=60)
         observation = (initial.stdout or "") + (initial.stderr or "")
-        v24_split_attractor = brain.ltm_policy in {
-            "split_attractor_v24",
-            "naive_latch_v24",
-            "split_attractor_v25_lenient",
-        }
+        v24_split_attractor = brain.ltm_policy in _SPLIT_ATTRACTOR_RUNTIME_POLICIES
         v24_predictive = brain.ltm_policy == "predictive_coding_v24"
         failure_locked = brain.ltm_policy == "failure_locked_v21"
         evidence_gated = brain.ltm_policy in {
@@ -578,6 +578,7 @@ class AgentHarness(BaseAgent):
         }
         repository_evidence_window = ""
         sa_recent_observations: list[str] = []
+        sa_diagnostic_buffer = DiagnosticStateBuffer(max_recent=2, max_chars=16000)
         sa_stagnation_steps = 0
         sa_edited_since_latch = False
         sa_pending_counterevidence = False
@@ -590,7 +591,6 @@ class AgentHarness(BaseAgent):
             )
         history: list[dict] = []
         rca_focused_commands: list[str] = []
-        base_steps = int(os.environ.get("METACORSI_DSH_MAX_STEPS", "24"))
         extension_steps = int(os.environ.get("METACORSI_DSH_MAX_EXTENSION", "6"))
         max_steps = base_steps
         hard_max = base_steps + max(0, extension_steps)
@@ -611,7 +611,7 @@ class AgentHarness(BaseAgent):
                 observation += "\n\n" + await self._audit_candidate(environment)
             knowledge_update = ""
             if v24_split_attractor and step > 1:
-                live_window = "\n".join(sa_recent_observations[-2:])[-16000:]
+                live_window = sa_diagnostic_buffer.render_window()
                 sa_directive, sa_step = brain.step_working_memory(
                     instruction,
                     task_id=self.session_id or "deepswe",
@@ -870,6 +870,11 @@ RECENT ACTION SUMMARY:
                 if feedback["test_failed"]:
                     tagged_obs = "METACORSI_CONFIRMED_FAILURE_EVIDENCE\n" + observation
                 sa_recent_observations.append(tagged_obs[-10000:])
+                sa_diagnostic_buffer.record(
+                    tagged_obs,
+                    is_diagnostic_failure=bool(feedback["test_failed"] or rca_record),
+                    resolved=bool(feedback["test_passed"] and not feedback["test_failed"]),
+                )
             elif failure_locked:
                 confirmed_failure = _confirmed_focused_failure(commands, return_codes)
                 if confirmed_failure:
@@ -911,9 +916,9 @@ RECENT ACTION SUMMARY:
                     history[-1]["completion_blocked_by_rca_gate"] = True
                     if v24_split_attractor:
                         sa_pending_counterevidence = True
-                        sa_recent_observations.append(
-                            "METACORSI_CONFIRMED_FAILURE_EVIDENCE\n" + observation[-10000:]
-                        )
+                        gate_obs = "METACORSI_CONFIRMED_FAILURE_EVIDENCE\n" + observation[-10000:]
+                        sa_recent_observations.append(gate_obs)
+                        sa_diagnostic_buffer.record(gate_obs, is_diagnostic_failure=True)
                     continue
                 history[-1]["rca_focused_gate"] = "passed" if gate_commands else "not-required"
                 materialization = await self._materialize_candidate(environment, "agent-done")
@@ -925,6 +930,9 @@ RECENT ACTION SUMMARY:
                 history[-1]["completion"] = "step_budget_exhausted_candidate_checkpointed"
         (self.logs_dir / "dsh_bridge.json").write_text(
             json.dumps({"model": self.model_name, "control_mode": control_mode,
+                        "ltm_policy": brain.ltm_policy,
+                        "memory_strategy": os.environ.get("METACORSI_MEMORY_STRATEGY", "v23_modular"),
+                        "benchmark": brain.benchmark,
                         "knowledge_store": knowledge_path,
                         "grounding": (active_grounding_receipt
                                       if (failure_locked or v24_split_attractor)

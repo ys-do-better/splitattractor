@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import math
 import os
 import re
 from dataclasses import asdict, dataclass
@@ -11,12 +12,19 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from ..io import atomic_json
+from .domain_profiles import (
+    DomainProfile,
+    extract_error_signature,
+    get_domain_profile,
+    infer_benchmark_name,
+    normalize_benchmark_name,
+)
 from .grounding import (CAPABILITY_PATTERNS, GroundedKnowledgeGraph, capability_family,
                         repository_family, task_matches)
 from .store import KnowledgeAtom, knowledge_tags
 
 
-_TASK_ATOM = re.compile(r"^deepswe\.(.+?)\.(pass|fail)\.[pmrfs]\.", re.I)
+_TASK_ATOM = re.compile(r"^([a-z0-9_-]+)\.(.+?)\.(pass|fail)\.[pmrfs]\.", re.I)
 _CAUSAL_CUES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("normalization", ("normalize", "normalization", "tokenize", "canonical")),
     ("dispatch-registration", ("dispatch", "register", "registration", "export", "public")),
@@ -74,9 +82,85 @@ _V24_POLICIES = {
 
 _V25_POLICIES = {
     "split_attractor_v25_lenient",
+    "local_only_v25",
+    "v25_ablate_no_diag_gate",
+    "v25_ablate_no_prefilter",
+    "v25_ablate_no_downweight",
+}
+
+_SPLIT_ATTRACTOR_RUNTIME_POLICIES = {
+    "split_attractor_v24",
+    "naive_latch_v24",
+    *_V25_POLICIES,
 }
 
 _V24_V25_POLICIES = _V24_POLICIES | _V25_POLICIES
+
+
+def split_attractor_policy_flags(policy: str) -> dict[str, Any]:
+    """Single source of truth for V24/V25 Split-Attractor and ablation policy behavior."""
+    if policy == "naive_latch_v24":
+        return {
+            "mode": "naive",
+            "use_diag_gate": False,
+            "use_prefilter": False,
+            "use_downweight": False,
+            "local_only": False,
+            "use_v25_scoring": False,
+        }
+    if policy == "local_only_v25":
+        return {
+            "mode": "lenient",
+            "use_diag_gate": True,
+            "use_prefilter": True,
+            "use_downweight": True,
+            "local_only": True,
+            "use_v25_scoring": True,
+        }
+    if policy == "v25_ablate_no_diag_gate":
+        return {
+            "mode": "lenient",
+            "use_diag_gate": False,
+            "use_prefilter": True,
+            "use_downweight": True,
+            "local_only": False,
+            "use_v25_scoring": True,
+        }
+    if policy == "v25_ablate_no_prefilter":
+        return {
+            "mode": "lenient",
+            "use_diag_gate": True,
+            "use_prefilter": False,
+            "use_downweight": True,
+            "local_only": False,
+            "use_v25_scoring": True,
+        }
+    if policy == "v25_ablate_no_downweight":
+        return {
+            "mode": "lenient",
+            "use_diag_gate": True,
+            "use_prefilter": True,
+            "use_downweight": False,
+            "local_only": False,
+            "use_v25_scoring": True,
+        }
+    if policy == "split_attractor_v25_lenient":
+        return {
+            "mode": "lenient",
+            "use_diag_gate": True,
+            "use_prefilter": True,
+            "use_downweight": True,
+            "local_only": False,
+            "use_v25_scoring": True,
+        }
+    return {
+        "mode": "sa",
+        "use_diag_gate": False,
+        "use_prefilter": False,
+        "use_downweight": False,
+        "local_only": False,
+        "use_v25_scoring": False,
+    }
 
 _DIAGNOSTIC_FAILURE_TRACE = re.compile(
     r"(?:METACORSI_CONFIRMED_FAILURE_EVIDENCE|METACORSI RCA|RCA FOCUSED GATE BLOCKED|"
@@ -175,20 +259,39 @@ def _strategy_score(strategy: str, *, capability: float, causal: float,
     return max(.01, min(1.0, score))
 
 
+def _atom_benchmark(atom: KnowledgeAtom) -> str:
+    match = _TASK_ATOM.match(atom.atom_id)
+    if not match:
+        return "general"
+    return normalize_benchmark_name(match.group(1)) or "general"
+
+
 def _atom_task(atom: KnowledgeAtom) -> tuple[str, str]:
     match = _TASK_ATOM.match(atom.atom_id)
     if not match:
         return "", "unknown"
-    return match.group(1), match.group(2).lower()
+    return match.group(2), match.group(3).lower()
 
 
-def _causal_loci(text: str) -> tuple[str, ...]:
+def _causal_loci(
+    text: str,
+    cues_table: tuple[tuple[str, tuple[str, ...]], ...] = _CAUSAL_CUES,
+) -> tuple[str, ...]:
     tokens = set(knowledge_tags(text))
-    found = [name for name, cues in _CAUSAL_CUES if tokens.intersection(cues)]
+    lower = text.lower()
+    found = [
+        name
+        for name, cues in cues_table
+        if tokens.intersection(cues)
+        or any((" " in cue and cue in lower) for cue in cues)
+    ]
     return tuple(found or ("unspecified",))
 
 
-def _capability_affinities(text: str) -> dict[str, float]:
+def _capability_affinities(
+    text: str,
+    patterns: tuple[tuple[str, tuple[str, ...]], ...] = CAPABILITY_PATTERNS,
+) -> dict[str, float]:
     """Return a multi-label Situation-Graph profile instead of one hard class.
 
     Tasks commonly span parsing, lifecycle, and state propagation at once.  V22
@@ -206,24 +309,38 @@ def _capability_affinities(text: str) -> dict[str, float]:
                 for token in tokens
             )
         )
-        for name, cues in CAPABILITY_PATTERNS
+        for name, cues in patterns
     }
     strongest = max(raw.values(), default=0)
     if strongest == 0:
-        return {name: 0.0 for name, _ in CAPABILITY_PATTERNS}
+        return {name: 0.0 for name, _ in patterns}
     return {name: count / strongest for name, count in raw.items()}
 
 
-def _situation_capability_affinities(task_id: str, task_text: str) -> dict[str, float]:
+def _situation_capability_affinities(
+    task_id: str,
+    task_text: str,
+    patterns: tuple[tuple[str, tuple[str, ...]], ...] = CAPABILITY_PATTERNS,
+) -> dict[str, float]:
     """Blend stable task identity with issue prose without collapsing to one label."""
-    identity = _capability_affinities(task_id)
-    description = _capability_affinities(task_text)
+    identity = _capability_affinities(task_id, patterns)
+    description = _capability_affinities(task_text, patterns)
     if max(identity.values(), default=0.0) == 0.0:
         return description
     return {
         name: min(1.0, 0.70 * identity.get(name, 0.0) + 0.30 * description.get(name, 0.0))
-        for name, _ in CAPABILITY_PATTERNS
+        for name, _ in patterns
     }
+
+
+def _profile_capability_family(text: str, profile: DomainProfile) -> str:
+    if profile.benchmark == "deepswe":
+        return capability_family(text)
+    affinities = _capability_affinities(text, profile.capability_patterns)
+    best_name = max(affinities, key=lambda k: affinities[k], default="repository-contract")
+    if affinities.get(best_name, 0.0) <= 0.0:
+        return "general-contract"
+    return best_name
 
 
 def _semantic_episode_projection(content: str, limit: int = 360) -> str:
@@ -376,15 +493,20 @@ class IndexedLTM:
             name: {} for name in ("task", "repository", "capability", "failure_mode", "causal_locus")
         }
         for atom in atoms:
+            bench = _atom_benchmark(atom)
+            profile = get_domain_profile(bench)
             task, outcome = _atom_task(atom)
             meta = graph.metadata(atom)
             scope = meta.get("scope") or {}
             repository = str(scope.get("repository") or (repository_family(task) if task else "general"))
-            capability = str(scope.get("capability") or capability_family(
-                " ".join((task, atom.content, " ".join(atom.tags)))
-            ))
+            joined_text = " ".join((task, atom.content, " ".join(atom.tags)))
+            capability = str(
+                scope.get("capability")
+                or _profile_capability_family(joined_text, profile)
+            )
             failure = _failure_mode(atom, meta)
-            loci = _causal_loci(" ".join((atom.content, " ".join(atom.tags))))
+            cues_table = _CAUSAL_CUES if bench == "deepswe" else profile.causal_cues
+            loci = _causal_loci(" ".join((atom.content, " ".join(atom.tags))), cues_table)
             record = AtomRecord(atom, task, outcome, repository, capability, failure, loci,
                                 str(meta.get("status") or "legacy"))
             records[atom.atom_id] = record
@@ -1167,9 +1289,26 @@ class IndexedLTM:
         repository_evidence: str = "",
         limit: int = 14,
         policy: str = "split_attractor_v24",
+        benchmark: str | None = None,
+        allow_cross_benchmark: bool | None = None,
     ) -> tuple[RetrievalBundle, tuple[Any, ...], dict[str, Any]]:
-        """Compute PFG candidate signals u_i(t) and condition-matched late groundings for V24."""
+        """Compute PFG candidate signals u_i(t) and condition-matched late groundings for V24/V25."""
         from .split_attractor import CandidateSignal
+
+        flags = split_attractor_policy_flags(policy)
+        use_v25 = bool(flags["use_v25_scoring"])
+        use_diag_gate = bool(flags["use_diag_gate"])
+        use_downweight = bool(flags["use_downweight"])
+        local_only = bool(flags["local_only"])
+
+        active_benchmark = infer_benchmark_name(task_id, benchmark)
+        profile = get_domain_profile(active_benchmark)
+        cross_bench_allowed = (
+            os.environ.get("METACORSI_ALLOW_CROSS_BENCHMARK", "").strip().lower()
+            in {"1", "true", "yes"}
+            if allow_cross_benchmark is None
+            else bool(allow_cross_benchmark)
+        )
 
         bundle = self.retrieve(
             task_id=task_id,
@@ -1183,8 +1322,20 @@ class IndexedLTM:
         full_material = f"{task_material} {live_text}".strip()
         task_query = set(knowledge_tags(task_material))
         evidence_query = set(knowledge_tags(live_text)) if live_text else set()
-        task_affinities = _situation_capability_affinities(task_id, task_text)
-        live_affinities = _capability_affinities(live_text) if live_text else {}
+
+        cap_patterns = (
+            profile.capability_patterns
+            if (use_v25 or active_benchmark != "deepswe")
+            else CAPABILITY_PATTERNS
+        )
+        cues_table = (
+            profile.causal_cues
+            if (use_v25 or active_benchmark != "deepswe")
+            else _CAUSAL_CUES
+        )
+
+        task_affinities = _situation_capability_affinities(task_id, task_text, cap_patterns)
+        live_affinities = _capability_affinities(live_text, cap_patterns) if live_text else {}
         has_live_cap = max(live_affinities.values(), default=0.0) > 0.0
         if has_live_cap:
             blended_affinities = {
@@ -1193,22 +1344,60 @@ class IndexedLTM:
                     0.65 * live_affinities.get(name, 0.0)
                     + 0.35 * task_affinities.get(name, 0.0),
                 )
-                for name, _ in CAPABILITY_PATTERNS
+                for name, _ in cap_patterns
             }
         else:
             blended_affinities = dict(task_affinities)
 
-        evidence_loci = set(_causal_loci(live_text)) if live_text else set()
-        task_loci = set(_causal_loci(task_material))
-        live_symbols = _extract_live_symbols(live_text)
+        evidence_loci = set(_causal_loci(live_text, cues_table)) if live_text else set()
+        task_loci = set(_causal_loci(task_material, cues_table))
+        live_symbols = (
+            profile.extract_symbols(live_text)
+            if (use_v25 or active_benchmark != "deepswe")
+            else _extract_live_symbols(live_text)
+        )
         confirmed_failure = "METACORSI_CONFIRMED_FAILURE_EVIDENCE" in live_text
         has_rca_directive = "METACORSI RCA" in live_text
         has_diagnostic_evidence = (
             confirmed_failure
             or has_rca_directive
-            or _has_diagnostic_failure_evidence(live_text)
+            or (
+                profile.has_diagnostic_evidence(live_text)
+                if (use_v25 or active_benchmark != "deepswe")
+                else _has_diagnostic_failure_evidence(live_text)
+            )
         )
-        is_v25_lenient = policy == "split_attractor_v25_lenient"
+        error_sig = extract_error_signature(live_text)
+
+        if local_only:
+            pfg_summary = {
+                "benchmark": active_benchmark,
+                "domain_family": profile.family,
+                "has_live_evidence": bool(live_text),
+                "has_diagnostic_evidence": has_diagnostic_evidence,
+                "evidence_loci": sorted(evidence_loci),
+                "live_symbols": list(live_symbols),
+                "confirmed_failure": confirmed_failure,
+                "error_signature": error_sig,
+                "candidate_count": 0,
+                "local_only_ablation": True,
+            }
+            return bundle, (), pfg_summary
+
+        # Precompute corpus IDF across abstractions for domain-agnostic hybrid similarity.
+        doc_freq: dict[str, int] = {}
+        abs_tokens_map: dict[str, set[str]] = {}
+        total_abs = max(1, len(self.abstractions))
+        for abs_id, abs_obj in self.abstractions.items():
+            toks = set(knowledge_tags(abs_obj.invariant)) | set(abs_obj.trigger_tags)
+            for aid in abs_obj.supporting_atom_ids:
+                rec = self.records.get(aid)
+                if rec and rec.outcome == "pass":
+                    toks.update(rec.atom.tags or knowledge_tags(rec.atom.content))
+            toks -= _RELATION_STOP_TAGS
+            abs_tokens_map[abs_id] = toks
+            for tok in toks:
+                doc_freq[tok] = doc_freq.get(tok, 0) + 1
 
         task_key = self._matching_task_key(task_id)
         task_records = tuple(
@@ -1268,9 +1457,46 @@ class IndexedLTM:
             if any(task_matches(task, task_id) for task in support_tasks):
                 continue
 
+            support_benchmarks = {
+                _atom_benchmark(self.records[atom_id].atom)
+                for atom_id in abstract.supporting_atom_ids
+                if atom_id in self.records
+            }
+            same_benchmark = (
+                active_benchmark in support_benchmarks
+                or "general" in support_benchmarks
+                or not support_benchmarks
+            )
+            is_cross_benchmark = not same_benchmark
+            if is_cross_benchmark:
+                # Benchmark namespace isolation: suppress cross-bench abstractions by
+                # default; when explicitly enabled (e.g., zero-shot DeepSWE -> SWE-bench),
+                # admit only validated/transferable abstractions.
+                if not cross_bench_allowed or abstract.status not in {"validated", "transferable"}:
+                    continue
+
             verified, rejected = grounding_evidence.get(abstract.abstract_id, (0, 0))
             cap_score = blended_affinities.get(abstract.capability, 0.0)
             live_cap_score = live_affinities.get(abstract.capability, 0.0) if live_text else 0.0
+
+            # Hybrid IDF-weighted semantic similarity across live evidence & abstraction tokens.
+            abs_toks = abs_tokens_map.get(abstract.abstract_id, set())
+            sem_shared = evidence_query.intersection(abs_toks) if live_text else set()
+            if sem_shared and abs_toks:
+                shared_idf = sum(
+                    math.log(1.0 + total_abs / (1.0 + doc_freq.get(t, 1)))
+                    for t in sem_shared
+                )
+                norm_idf = max(
+                    1.0,
+                    sum(
+                        math.log(1.0 + total_abs / (1.0 + doc_freq.get(t, 1)))
+                        for t in sorted(evidence_query)[:10]
+                    ),
+                )
+                semantic_sim = min(1.0, shared_idf / norm_idf)
+            else:
+                semantic_sim = 0.0
 
             # Causal and trigger scores are driven by live repository evidence so
             # Step 0 prose alone cannot prematurely open the disinhibitory gate.
@@ -1299,7 +1525,7 @@ class IndexedLTM:
             }
             stop_tags = (
                 _GENERIC_SHELL_STOP_TAGS | _V25_LENIENT_GENERIC_STOP_TAGS
-                if is_v25_lenient
+                if use_v25
                 else _GENERIC_SHELL_STOP_TAGS
             )
             effective_triggers = tuple(
@@ -1356,18 +1582,35 @@ class IndexedLTM:
                 specificity=specificity,
                 status_ok=abstract.status in {"validated", "transferable"},
             )
-            if locus_in_live and (len(matched_cues) >= 1 or confirmed_failure):
+            if locus_in_live and (len(matched_cues) >= 1 or confirmed_failure or (use_v25 and has_diagnostic_evidence)):
                 # Cross-capability causal bridge: when live evidence confirms the
                 # exact causal locus and cues, allow causal resonance to reach
                 # the disinhibition threshold even if the capability label differs.
+                eff_trigger = max(
+                    trigger_score,
+                    0.45 if (confirmed_failure or (use_v25 and has_diagnostic_evidence)) else 0.0,
+                    0.50 * semantic_sim if use_v25 else 0.0,
+                )
                 causal_bridge = (
                     0.34 * causal_score
-                    + 0.26 * max(trigger_score, 0.45 if confirmed_failure else 0.0)
-                    + 0.20 * cap_score
+                    + 0.26 * eff_trigger
+                    + 0.20 * max(cap_score, 0.50 * semantic_sim if use_v25 else 0.0)
                     + 0.10 * source_score
                     + 0.10 * feedback_score
                 )
                 u_score = max(u_score, min(1.0, causal_bridge))
+            elif use_v25 and has_diagnostic_evidence and semantic_sim >= 0.45 and len(matched_cues) >= 2:
+                # Open-domain hybrid fallback: when fixed capability/causal taxonomies
+                # miss on an unseen benchmark, strong IDF-weighted semantic overlap
+                # backed by concrete diagnostic evidence can still surface a candidate.
+                hybrid_bridge = (
+                    0.42 * semantic_sim
+                    + 0.26 * trigger_score
+                    + 0.14 * cap_score
+                    + 0.10 * source_score
+                    + 0.08 * feedback_score
+                )
+                u_score = max(u_score, min(1.0, hybrid_bridge))
             if not live_text:
                 # Without live repository evidence, scale down static prior so
                 # u_i(0) stays sub-threshold while preserving candidate ordering.
@@ -1378,16 +1621,17 @@ class IndexedLTM:
             cap_or_causal_aligned = (
                 live_cap_score >= 0.35
                 or task_affinities.get(abstract.capability, 0.0) >= 0.5
-                or (locus_in_live and (cap_score >= 0.25 or confirmed_failure))
+                or (locus_in_live and (cap_score >= 0.25 or confirmed_failure or (use_v25 and has_diagnostic_evidence)))
+                or (use_v25 and has_diagnostic_evidence and semantic_sim >= 0.45 and len(matched_cues) >= 2)
             )
             # When the task already has a verified exact-task Fast Delta recipe or
             # a reflected same-task near-miss invariant in Working Memory, keep
             # cross-task schemas inhibited unless a confirmed test failure requires
             # cross-task diagnostic rescue.
-            if is_v25_lenient:
+            if use_v25:
                 # Preserve verified exact-task Fast Delta recipes; for unresolved
                 # tasks (even with near-miss reflections), allow a downweighted
-                # diagnostic hypothesis when a confirmed test failure hits a live
+                # diagnostic hypothesis when a confirmed failure hits a live
                 # causal locus.
                 fast_delta_allows_cross_task = (
                     not has_exact_fast_delta
@@ -1397,30 +1641,45 @@ class IndexedLTM:
                     and len(matched_cues) >= 2
                     and cap_score >= 0.25
                 )
-                # V25-Lenient Improvement 1: never open the gate on bare lexical
-                # overlap alone. Require concrete diagnostic/failure evidence AND
-                # live causal-locus alignment. Confirmed test failures with a live
-                # causal locus permit cross-capability diagnostic transfer; non-test
-                # RCA/error traces additionally require multi-signal structural support.
-                structural_cue_ok = (
-                    (confirmed_failure and locus_in_live)
-                    or (len(matched_cues) >= 2 and (live_cap_score >= 0.25 or cap_score >= 0.35))
-                    or (
-                        has_rca_directive
-                        and locus_in_live
-                        and len(matched_cues) >= 1
-                        and bool(live_symbols)
-                        and (live_cap_score >= 0.25 or cap_score >= 0.35)
+                # V25-Lenient Improvement 1 (controlled by use_diag_gate for ablations):
+                # never open the gate on bare lexical overlap alone. Require concrete
+                # diagnostic/failure evidence AND live causal/semantic alignment.
+                if use_diag_gate:
+                    structural_cue_ok = (
+                        (confirmed_failure and locus_in_live)
+                        or (
+                            has_diagnostic_evidence
+                            and locus_in_live
+                            and (
+                                len(matched_cues) >= 2
+                                or (len(matched_cues) >= 1 and (live_cap_score >= 0.25 or cap_score >= 0.35 or bool(live_symbols)))
+                            )
+                        )
+                        or (
+                            has_diagnostic_evidence
+                            and semantic_sim >= 0.45
+                            and len(matched_cues) >= 2
+                        )
                     )
-                )
-                condition_matched = (
-                    bool(live_text)
-                    and has_diagnostic_evidence
-                    and locus_in_live
-                    and cap_or_causal_aligned
-                    and fast_delta_allows_cross_task
-                    and structural_cue_ok
-                )
+                    condition_matched = (
+                        bool(live_text)
+                        and has_diagnostic_evidence
+                        and (locus_in_live or (semantic_sim >= 0.45 and len(matched_cues) >= 2))
+                        and cap_or_causal_aligned
+                        and fast_delta_allows_cross_task
+                        and structural_cue_ok
+                    )
+                else:
+                    # Ablation arm: disable diagnostic evidence gate while keeping
+                    # pre-filter and downweighting active.
+                    cue_satisfied = len(matched_cues) >= 1 or (confirmed_failure and locus_in_live)
+                    condition_matched = (
+                        bool(live_text)
+                        and cap_or_causal_aligned
+                        and fast_delta_allows_cross_task
+                        and cue_satisfied
+                        and (locus_in_live or locus_in_task or confirmed_failure or has_rca_directive)
+                    )
             else:
                 fast_delta_allows_cross_task = (
                     not (has_exact_fast_delta or has_reflected_near_miss)
@@ -1493,7 +1752,7 @@ class IndexedLTM:
                 ),
             )
             chosen: list[AtomRecord] = []
-            role_kinds = ("R", "S", "F") if is_v25_lenient else ("R", "F", "S")
+            role_kinds = ("R", "S", "F") if use_downweight else ("R", "F", "S")
             for kind in role_kinds:
                 match = next((record for record in source_records if record.atom.kind == kind), None)
                 if match:
@@ -1501,7 +1760,7 @@ class IndexedLTM:
             if not chosen:
                 chosen = source_records[:2]
             selected_source_atoms = tuple(record.atom.atom_id for record in chosen)
-            if is_v25_lenient:
+            if use_downweight:
                 episode_roles = "; ".join(
                     (
                         f"F(tentative_clue)={_semantic_episode_projection(record.atom.content)}"
@@ -1519,15 +1778,21 @@ class IndexedLTM:
                     f"DIAGNOSTIC HYPOTHESIS (low-weight prior): {abstract.invariant}",
                     f"ANALOGICAL REFERENCE {source_task} (non-binding clue): {episode_roles}",
                     (
-                        "DIAGNOSTIC CHECK: check whether current repository evidence exhibits this causal boundary;"
-                        f"{symbol_clause} treat as a tentative hypothesis, not an edit command—discard if local code disagrees."
+                        "DIAGNOSTIC CHECK: check whether current evidence exhibits this causal boundary;"
+                        f"{symbol_clause} treat as a tentative hypothesis, not an edit command—discard if local evidence disagrees."
                     ),
                 )
                 actions = tuple(re.sub(r"\s+", " ", item).strip()[:240] for item in actions)
-                # V25-Lenient Improvement 3: downweight the cross-task proposal so
-                # local repository evidence always retains clear majority authority.
-                base_residual = 0.12 if has_verified_task_memory else 0.28
-                residual_weight = min(0.28, base_residual * (0.25 + 0.75 * source_match_score))
+                # V25-Lenient Improvement 3: downweight the cross-task proposal using
+                # the active DomainProfile caps so local evidence keeps majority authority.
+                base_residual = (
+                    profile.max_residual_known
+                    if has_verified_task_memory
+                    else profile.max_residual_novel
+                )
+                residual_weight = min(
+                    base_residual, base_residual * (0.25 + 0.75 * source_match_score)
+                )
                 local_weight = 1.0 - residual_weight
                 strategy_label = "split_attractor_lenient"
                 authority_label = "DIAGNOSTIC_HYPOTHESIS"
@@ -1563,6 +1828,8 @@ class IndexedLTM:
                 )
             bindings = {
                 "task": task_id,
+                "benchmark": active_benchmark,
+                "domain_family": profile.family,
                 "repository": repository,
                 "capability": abstract.capability,
                 "causal_locus": abstract.causal_locus,
@@ -1571,16 +1838,19 @@ class IndexedLTM:
                 "capability_similarity": f"{cap_score:.3f}",
                 "causal_similarity": f"{causal_score:.3f}",
                 "trigger_similarity": f"{trigger_score:.3f}",
+                "semantic_similarity": f"{semantic_sim:.3f}",
                 "feedback_reliability": f"{feedback_score:.3f}",
                 "target_roles": ",".join(matched_cues) or "structural-analogy",
                 "live_symbols": ",".join(live_symbols) or "pending-observation",
                 "source_situations": ",".join(sorted(support_tasks)),
+                "source_benchmarks": ",".join(sorted(support_benchmarks)) or "general",
+                "cross_benchmark_transfer": "true" if is_cross_benchmark else "false",
                 "counterevidence": str(rejected),
                 "module": f"{abstract.capability}/{abstract.causal_locus}",
                 "memory_strategy": strategy_label,
                 "authority": authority_label,
-                "proposal_downweighted": "true" if is_v25_lenient else "false",
-                "diagnostic_tone": "true" if is_v25_lenient else "false",
+                "proposal_downweighted": "true" if use_downweight else "false",
+                "diagnostic_tone": "true" if use_downweight else "false",
                 "source_episode": source_task,
                 "source_episode_match": f"{source_match_score:.3f}",
                 "local_episode_weight": f"{local_weight:.3f}",
@@ -1636,11 +1906,14 @@ class IndexedLTM:
             key=lambda s: (-1 if s.condition_matched else 0, -s.u_score, s.abstract_id)
         )
         pfg_summary = {
+            "benchmark": active_benchmark,
+            "domain_family": profile.family,
             "has_live_evidence": bool(live_text),
             "has_diagnostic_evidence": has_diagnostic_evidence,
             "evidence_loci": sorted(evidence_loci),
             "live_symbols": list(live_symbols),
             "confirmed_failure": confirmed_failure,
+            "error_signature": error_sig,
             "candidate_count": len(signals),
         }
         return bundle, tuple(signals), pfg_summary
@@ -1648,6 +1921,8 @@ class IndexedLTM:
     def ground(self, *, task_id: str, task_text: str, repository_evidence: str = "",
                limit: int = 14, abstraction_limit: int = 3,
                policy: str = "full_v1",
+               benchmark: str | None = None,
+               allow_cross_benchmark: bool | None = None,
                ) -> tuple[RetrievalBundle, tuple[GroundingRecord, ...]]:
         """Reverse-apply abstract knowledge to a concrete task context.
 
@@ -1655,27 +1930,31 @@ class IndexedLTM:
         persists them with the episode; post-verifier evolution marks each
         receipt verified or rejected and consolidates that evidence next turn.
         """
-        if policy in {"split_attractor_v24", "naive_latch_v24", "split_attractor_v25_lenient"}:
+        if policy in _SPLIT_ATTRACTOR_RUNTIME_POLICIES:
             from .split_attractor import SplitAttractorWM
 
-            if policy == "naive_latch_v24":
-                mode = "naive"
-            elif policy == "split_attractor_v25_lenient":
-                mode = "lenient"
-            else:
-                mode = "sa"
+            flags = split_attractor_policy_flags(policy)
             bundle, signals, pfg_summary = self.score_candidates(
                 task_id=task_id,
                 task_text=task_text,
                 repository_evidence=repository_evidence,
                 limit=limit,
                 policy=policy,
+                benchmark=benchmark,
+                allow_cross_benchmark=allow_cross_benchmark,
             )
-            wm = SplitAttractorWM(mode=mode)
+            if flags["local_only"]:
+                return bundle, ()
+            wm = SplitAttractorWM(
+                mode=flags["mode"],
+                filter_matched_first=flags["use_prefilter"],
+                require_diagnostic_evidence=flags["use_diag_gate"],
+            )
             step_res = wm.step(
                 signals,
                 has_live_evidence=bool(repository_evidence.strip()),
                 has_diagnostic_evidence=pfg_summary.get("has_diagnostic_evidence"),
+                error_signature=pfg_summary.get("error_signature"),
                 pfg_summary=pfg_summary,
             )
             groundings = (step_res.active_grounding,) if step_res.active_grounding else ()
@@ -2343,7 +2622,7 @@ def render_grounded_application(bundle: RetrievalBundle,
                 f"  scope_guard={list(record.scope_guard)}",
                 f"  verify={list(record.verification_plan)}",
             ))
-        elif policy == "split_attractor_v25_lenient":
+        elif policy in _V25_POLICIES and split_attractor_policy_flags(policy)["use_downweight"]:
             lines.extend((
                 f"- SPLIT-ATTRACTOR V25-LENIENT DIAGNOSTIC PRIOR {record.grounding_id}: strategy={record.bindings.get('memory_strategy')}; module={record.bindings.get('module')}; abstract={record.abstract_id}",
                 f"  mixture=local_episode:{record.bindings.get('local_episode_weight')} + diagnostic_prior:{record.bindings.get('abstract_residual_weight')} (downweighted)",
@@ -2352,10 +2631,10 @@ def render_grounded_application(bundle: RetrievalBundle,
                 "  authority=DIAGNOSTIC_HYPOTHESIS: treat this low-weight cross-task prior as a diagnostic clue, NOT an edit command; verify the causal mechanism against current repository code and focused tests, and ignore it if local evidence disagrees.",
                 f"  verify={list(record.verification_plan)}",
             ))
-        elif policy in {"modular_reverse_v23", *_V24_POLICIES}:
+        elif policy in {"modular_reverse_v23", *_V24_V25_POLICIES}:
             header_tag = (
                 "SPLIT-ATTRACTOR LATCHED GROUNDING"
-                if policy in _V24_POLICIES
+                if policy in _V24_V25_POLICIES
                 else "MODULAR REVERSE GROUNDING"
             )
             lines.extend((
@@ -2417,9 +2696,11 @@ def render_split_attractor_directive(
     policy: str = "split_attractor_v24",
 ) -> str:
     """Render dynamic V24/V25 SA-WM knowledge injection or re-inhibitory retraction directive."""
+    flags = split_attractor_policy_flags(policy)
     is_v25_lenient = (
-        policy == "split_attractor_v25_lenient"
-        or getattr(step_result, "mode", None) == "lenient"
+        bool(flags["use_downweight"])
+        if policy in _V25_POLICIES
+        else getattr(step_result, "mode", None) == "lenient"
     )
     if step_result.transition == "reinhibitory_erase":
         retracted = step_result.previous_abstract_id or "previous-schema"

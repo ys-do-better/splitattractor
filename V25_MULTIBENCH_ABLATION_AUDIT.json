@@ -1,0 +1,334 @@
+{
+  "by_benchmark": {
+    "deepswe": {
+      "split_attractor_v24": {
+        "lexical_false_open": true,
+        "diagnostic_hit": true,
+        "residual_weight": 0.65,
+        "diagnostic_tone": false,
+        "gate_open_rate": 0.75,
+        "gate_health_status": "healthy",
+        "stagnation_threshold": 2
+      },
+      "local_only_v25": {
+        "lexical_false_open": false,
+        "diagnostic_hit": false,
+        "residual_weight": null,
+        "diagnostic_tone": false,
+        "gate_open_rate": 0.0,
+        "gate_health_status": "always_closed_warning",
+        "stagnation_threshold": 2
+      },
+      "v25_ablate_no_diag_gate": {
+        "lexical_false_open": true,
+        "diagnostic_hit": true,
+        "residual_weight": 0.28,
+        "diagnostic_tone": true,
+        "gate_open_rate": 0.75,
+        "gate_health_status": "healthy",
+        "stagnation_threshold": 2
+      },
+      "v25_ablate_no_prefilter": {
+        "lexical_false_open": false,
+        "diagnostic_hit": true,
+        "residual_weight": 0.28,
+        "diagnostic_tone": true,
+        "gate_open_rate": 0.5,
+        "gate_health_status": "healthy",
+        "stagnation_threshold": 2
+      },
+      "v25_ablate_no_downweight": {
+        "lexical_false_open": false,
+        "diagnostic_hit": true,
+        "residual_weight": 0.65,
+        "diagnostic_tone": false,
+        "gate_open_rate": 0.5,
+        "gate_health_status": "healthy",
+        "stagnation_threshold": 2
+      },
+      "split_attractor_v25_lenient": {
+        "lexical_false_open": false,
+        "diagnostic_hit": true,
+        "residual_weight": 0.28,
+        "diagnostic_tone": true,
+        "gate_open_rate": 0.5,
+        "gate_health_status": "healthy",
+        "stagnation_threshold": 2
+      }
+    },
+    "terminal_bench": {
+      "split_attractor_v24": {
+        "lexical_false_open": true,
+        "diagnostic_hit": true,
+        "residual_weight": 0.65,
+        "diagnostic_tone": false,
+        "gate_open_rate": 0.75,
+        "gate_health_status": "healthy",
+        "stagnation_threshold": 2
+      },
+      "local_only_v25": {
+        "lexical_false_open": false,
+        "diagnostic_hit": false,
+        "residual_weight": null,
+        "diagnostic_tone": false,
+        "gate_open_rate": 0.0,
+        "gate_health_status": "always_closed_warning",
+        "stagnation_threshold": 2
+      },
+      "v25_ablate_no_diag_gate": {
+        "lexical_false_open": true,
+        "diagnostic_hit": true,
+        "residual_weight": 0.26,
+        "diagnostic_tone": true,
+        "gate_open_rate": 0.75,
+        "gate_health_status": "healthy",
+        "stagnation_threshold": 2
+      },
+      "v25_ablate_no_prefilter": {
+        "lexical_false_open": false,
+        "diagnostic_hit": true,
+        "residual_weight": 0.26,
+        "diagnostic_tone": true,
+        "gate_open_rate": 0.5,
+        "gate_health_status": "healthy",
+        "stagnation_threshold": 2
+      },
+      "v25_ablate_no_downweight": {
+        "lexical_false_open": false,
+        "diagnostic_hit": true,
+        "residual_weight": 0.65,
+        "diagnostic_tone": false,
+        "gate_open_rate": 0.5,
+        "gate_health_status": "healthy",
+        "stagnation_threshold": 2
+      },
+      "split_attractor_v25_lenient": {
+        "lexical_false_open": false,
+        "diagnostic_hit": true,
+        "residual_weight": 0.26,
+        "diagnostic_tone": true,
+        "gate_open_rate": 0.5,
+        "gate_health_status": "healthy",
+        "stagnation_threshold": 2
+      }
+    },
+    "appworld": {
+      "split_attractor_v24": {
+        "lexical_false_open": true,
+        "diagnostic_hit": true,
+        "residual_weight": 0.65,
+        "diagnostic_tone": false,
+        "gate_open_rate": 0.75,
+        "gate_health_status": "healthy",
+        "stagnation_threshold": 2
+      },
+      "local_only_v25": {
+        "lexical_false_open": false,
+        "diagnostic_hit": false,
+        "residual_weight": null,
+        "diagnostic_tone": false,
+        "gate_open_rate": 0.0,
+        "gate_health_status": "always_closed_warning",
+        "stagnation_threshold": 2
+      },
+      "v25_ablate_no_diag_gate": {
+        "lexical_false_open": true,
+        "diagnostic_hit": true,
+        "residual_weight": 0.25,
+        "diagnostic_tone": true,
+        "gate_open_rate": 0.75,
+        "gate_health_status": "healthy",
+        "stagnation_threshold": 2
+      },
+      "v25_ablate_no_prefilter": {
+        "lexical_false_open": false,
+        "diagnostic_hit": true,
+        "residual_weight": 0.25,
+        "diagnostic_tone": true,
+        "gate_open_rate": 0.5,
+        "gate_health_status": "healthy",
+        "stagnation_threshold": 2
+      },
+      "v25_ablate_no_downweight": {
+        "lexical_false_open": false,
+        "diagnostic_hit": true,
+        "residual_weight": 0.65,
+        "diagnostic_tone": false,
+        "gate_open_rate": 0.5,
+        "gate_health_status": "healthy",
+        "stagnation_threshold": 2
+      },
+      "split_attractor_v25_lenient": {
+        "lexical_false_open": false,
+        "diagnostic_hit": true,
+        "residual_weight": 0.25,
+        "diagnostic_tone": true,
+        "gate_open_rate": 0.5,
+        "gate_health_status": "healthy",
+        "stagnation_threshold": 2
+      }
+    },
+    "hotpotqa": {
+      "split_attractor_v24": {
+        "lexical_false_open": true,
+        "diagnostic_hit": true,
+        "residual_weight": 0.65,
+        "diagnostic_tone": false,
+        "gate_open_rate": 0.75,
+        "gate_health_status": "healthy",
+        "stagnation_threshold": 1
+      },
+      "local_only_v25": {
+        "lexical_false_open": false,
+        "diagnostic_hit": false,
+        "residual_weight": null,
+        "diagnostic_tone": false,
+        "gate_open_rate": 0.0,
+        "gate_health_status": "always_closed_warning",
+        "stagnation_threshold": 1
+      },
+      "v25_ablate_no_diag_gate": {
+        "lexical_false_open": true,
+        "diagnostic_hit": true,
+        "residual_weight": 0.16,
+        "diagnostic_tone": true,
+        "gate_open_rate": 0.75,
+        "gate_health_status": "healthy",
+        "stagnation_threshold": 1
+      },
+      "v25_ablate_no_prefilter": {
+        "lexical_false_open": false,
+        "diagnostic_hit": true,
+        "residual_weight": 0.16,
+        "diagnostic_tone": true,
+        "gate_open_rate": 0.5,
+        "gate_health_status": "healthy",
+        "stagnation_threshold": 1
+      },
+      "v25_ablate_no_downweight": {
+        "lexical_false_open": false,
+        "diagnostic_hit": true,
+        "residual_weight": 0.65,
+        "diagnostic_tone": false,
+        "gate_open_rate": 0.5,
+        "gate_health_status": "healthy",
+        "stagnation_threshold": 1
+      },
+      "split_attractor_v25_lenient": {
+        "lexical_false_open": false,
+        "diagnostic_hit": true,
+        "residual_weight": 0.16,
+        "diagnostic_tone": true,
+        "gate_open_rate": 0.5,
+        "gate_health_status": "healthy",
+        "stagnation_threshold": 1
+      }
+    },
+    "alfworld": {
+      "split_attractor_v24": {
+        "lexical_false_open": false,
+        "diagnostic_hit": true,
+        "residual_weight": 0.65,
+        "diagnostic_tone": false,
+        "gate_open_rate": 0.5,
+        "gate_health_status": "healthy",
+        "stagnation_threshold": 1
+      },
+      "local_only_v25": {
+        "lexical_false_open": false,
+        "diagnostic_hit": false,
+        "residual_weight": null,
+        "diagnostic_tone": false,
+        "gate_open_rate": 0.0,
+        "gate_health_status": "always_closed_warning",
+        "stagnation_threshold": 1
+      },
+      "v25_ablate_no_diag_gate": {
+        "lexical_false_open": false,
+        "diagnostic_hit": true,
+        "residual_weight": 0.22,
+        "diagnostic_tone": true,
+        "gate_open_rate": 0.5,
+        "gate_health_status": "healthy",
+        "stagnation_threshold": 1
+      },
+      "v25_ablate_no_prefilter": {
+        "lexical_false_open": false,
+        "diagnostic_hit": true,
+        "residual_weight": 0.22,
+        "diagnostic_tone": true,
+        "gate_open_rate": 0.5,
+        "gate_health_status": "healthy",
+        "stagnation_threshold": 1
+      },
+      "v25_ablate_no_downweight": {
+        "lexical_false_open": false,
+        "diagnostic_hit": true,
+        "residual_weight": 0.65,
+        "diagnostic_tone": false,
+        "gate_open_rate": 0.5,
+        "gate_health_status": "healthy",
+        "stagnation_threshold": 1
+      },
+      "split_attractor_v25_lenient": {
+        "lexical_false_open": false,
+        "diagnostic_hit": true,
+        "residual_weight": 0.22,
+        "diagnostic_tone": true,
+        "gate_open_rate": 0.5,
+        "gate_health_status": "healthy",
+        "stagnation_threshold": 1
+      }
+    }
+  },
+  "arm_summary": {
+    "split_attractor_v24": {
+      "lexical_false_opens": "4/5",
+      "diagnostic_hits": "5/5",
+      "mean_residual_weight": 0.65,
+      "diagnostic_tone_rate": 0.0,
+      "healthy_gate_benchmarks": "5/5"
+    },
+    "local_only_v25": {
+      "lexical_false_opens": "0/5",
+      "diagnostic_hits": "0/5",
+      "mean_residual_weight": null,
+      "diagnostic_tone_rate": 0.0,
+      "healthy_gate_benchmarks": "0/5"
+    },
+    "v25_ablate_no_diag_gate": {
+      "lexical_false_opens": "4/5",
+      "diagnostic_hits": "5/5",
+      "mean_residual_weight": 0.234,
+      "diagnostic_tone_rate": 1.0,
+      "healthy_gate_benchmarks": "5/5"
+    },
+    "v25_ablate_no_prefilter": {
+      "lexical_false_opens": "0/5",
+      "diagnostic_hits": "5/5",
+      "mean_residual_weight": 0.234,
+      "diagnostic_tone_rate": 1.0,
+      "healthy_gate_benchmarks": "5/5"
+    },
+    "v25_ablate_no_downweight": {
+      "lexical_false_opens": "0/5",
+      "diagnostic_hits": "5/5",
+      "mean_residual_weight": 0.65,
+      "diagnostic_tone_rate": 0.0,
+      "healthy_gate_benchmarks": "5/5"
+    },
+    "split_attractor_v25_lenient": {
+      "lexical_false_opens": "0/5",
+      "diagnostic_hits": "5/5",
+      "mean_residual_weight": 0.234,
+      "diagnostic_tone_rate": 1.0,
+      "healthy_gate_benchmarks": "5/5"
+    }
+  },
+  "cross_benchmark_zero_shot_check": {
+    "isolated_by_default": true,
+    "explicit_transfer_admitted": true,
+    "transfer_tagged_cross_benchmark": true,
+    "transfer_residual_weight": 0.28
+  }
+}

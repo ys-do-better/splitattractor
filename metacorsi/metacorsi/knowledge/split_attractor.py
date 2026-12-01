@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
+from .domain_profiles import budget_stagnation_threshold, extract_error_signature
 from .indexed_ltm import GroundingRecord
 
 
@@ -120,7 +121,11 @@ class SplitAttractorWM:
         maintain_threshold: float = 0.22,
         refractory_penalty: float = 0.35,
         refractory_decay: float = 0.60,
-        stagnation_threshold: int = 2,
+        stagnation_threshold: int | None = None,
+        max_steps: int | None = None,
+        stagnation_ratio: float = 0.08,
+        filter_matched_first: bool | None = None,
+        require_diagnostic_evidence: bool | None = None,
     ) -> None:
         if mode not in {"sa", "naive", "lenient"}:
             raise ValueError(f"unsupported SplitAttractorWM mode: {mode}")
@@ -132,7 +137,22 @@ class SplitAttractorWM:
         self.maintain_threshold = float(maintain_threshold)
         self.refractory_penalty = float(refractory_penalty)
         self.refractory_decay = float(refractory_decay)
-        self.stagnation_threshold = max(1, int(stagnation_threshold))
+        if stagnation_threshold is not None:
+            self.stagnation_threshold = max(1, int(stagnation_threshold))
+        else:
+            self.stagnation_threshold = budget_stagnation_threshold(
+                max_steps, ratio=stagnation_ratio, default=2
+            )
+        self.filter_matched_first = (
+            (mode == "lenient")
+            if filter_matched_first is None
+            else bool(filter_matched_first)
+        )
+        self.require_diagnostic_evidence = (
+            (mode == "lenient")
+            if require_diagnostic_evidence is None
+            else bool(require_diagnostic_evidence)
+        )
 
         self.step_count: int = 0
         self.gate: int = 0
@@ -145,6 +165,7 @@ class SplitAttractorWM:
         self.history: list[SplitAttractorStepResult] = []
         self._counterevidence_onset_step: int | None = None
         self._retraction_latencies: list[int] = []
+        self._last_error_signature: str = ""
 
     def reset(self) -> None:
         self.step_count = 0
@@ -158,6 +179,7 @@ class SplitAttractorWM:
         self.history.clear()
         self._counterevidence_onset_step = None
         self._retraction_latencies.clear()
+        self._last_error_signature = ""
 
     def _decay_refractory(self) -> None:
         updated: dict[str, float] = {}
@@ -176,6 +198,7 @@ class SplitAttractorWM:
         explicit_counterevidence: bool = False,
         stagnation_steps: int = 0,
         ordinary_command_failure: bool = False,
+        error_signature: str | None = None,
         pfg_summary: dict[str, Any] | None = None,
     ) -> SplitAttractorStepResult:
         """Advance PFG and hDeltaK by one step under disinhibitory/re-inhibitory gating."""
@@ -184,13 +207,25 @@ class SplitAttractorWM:
         prev_abstract_id = self.active_abstract_id
         prev_gate = self.gate
         summary_payload = dict(pfg_summary or {})
+        summary_payload.setdefault("has_live_evidence", bool(has_live_evidence))
         if has_diagnostic_evidence is None:
             diagnostic_evidence = bool(
                 summary_payload.get("has_diagnostic_evidence", has_live_evidence)
             )
         else:
             diagnostic_evidence = bool(has_diagnostic_evidence)
-        summary_payload.setdefault("has_diagnostic_evidence", diagnostic_evidence)
+        summary_payload["has_diagnostic_evidence"] = diagnostic_evidence
+        sig_value = (
+            error_signature
+            if error_signature is not None
+            else str(summary_payload.get("error_signature") or "")
+        )
+        error_signature_changed = bool(
+            sig_value and self._last_error_signature and sig_value != self._last_error_signature
+        )
+        if sig_value:
+            self._last_error_signature = sig_value
+        summary_payload["error_signature_changed"] = error_signature_changed
 
         # Decay short-term refractory penalties from earlier retractions.
         self._decay_refractory()
@@ -218,7 +253,7 @@ class SplitAttractorWM:
                     and current_signal.condition_matched
                     and current_signal.u_score >= self.open_threshold
                 )
-                if not still_strongly_supported:
+                if not still_strongly_supported and not error_signature_changed:
                     should_erase = True
                     erase_reason = (
                         f"persistent stagnation ({stagnation_steps} steps) without "
@@ -329,18 +364,20 @@ class SplitAttractorWM:
         summary_payload["matched_candidate_count"] = len(matched_ids)
         summary_payload["noise_top1_filtered"] = False
 
-        if self.mode == "lenient":
+        if self.filter_matched_first:
             # V25-Lenient: filter to condition-matched candidates BEFORE picking Top-1
             # so high-score unmatched noise cannot hog Top-1 and block a matched schema.
             if matched_ids:
-                winner_id = max(
+                ranked_pool = sorted(
                     matched_ids,
                     key=lambda aid: (
-                        round(p_scores.get(aid, 0.0), 6),
-                        round(u_scores.get(aid, 0.0), 6),
+                        -round(p_scores.get(aid, 0.0), 6),
+                        -round(u_scores.get(aid, 0.0), 6),
                         aid,
                     ),
                 )
+                winner_id = ranked_pool[0]
+                runner_up_p = p_scores.get(ranked_pool[1], 0.0) if len(ranked_pool) > 1 else 0.0
                 if raw_winner_id != winner_id and not by_id[raw_winner_id].condition_matched:
                     summary_payload["noise_top1_filtered"] = True
                     summary_payload["filtered_noise_id"] = raw_winner_id
@@ -349,10 +386,22 @@ class SplitAttractorWM:
                     )
             else:
                 winner_id = raw_winner_id
+                runner_up_p = 0.0
         else:
-            winner_id = raw_winner_id
+            ranked_all = sorted(
+                by_id,
+                key=lambda aid: (
+                    -round(p_scores.get(aid, 0.0), 6),
+                    -(1 if by_id[aid].condition_matched else 0),
+                    -round(u_scores.get(aid, 0.0), 6),
+                    aid,
+                ),
+            )
+            winner_id = ranked_all[0]
+            runner_up_p = p_scores.get(ranked_all[1], 0.0) if len(ranked_all) > 1 else 0.0
         winner_sig = by_id[winner_id]
         winner_p = p_scores.get(winner_id, 0.0)
+        summary_payload["winner_margin"] = round(max(0.0, winner_p - runner_up_p), 4)
 
         # ------------------------------------------------------------------
         # 3. Disinhibitory Gating Decision (g_t in {0, 1})
@@ -363,7 +412,9 @@ class SplitAttractorWM:
         if prev_gate == 0:
             # Gate is closed: require live evidence + condition match + threshold
             # In V25-Lenient, lexical overlap without diagnostic/failure evidence cannot open.
-            diagnostic_gate_ok = diagnostic_evidence if self.mode == "lenient" else True
+            diagnostic_gate_ok = (
+                diagnostic_evidence if self.require_diagnostic_evidence else True
+            )
             if (
                 has_live_evidence
                 and diagnostic_gate_ok
@@ -515,7 +566,8 @@ class SplitAttractorWM:
         return result
 
     def metrics(self) -> dict[str, Any]:
-        """Compute V24 evaluation metrics over the episode trajectory."""
+        """Compute V24/V25 evaluation & gate-health metrics over the episode trajectory."""
+        total = len(self.history)
         writes = sum(1 for item in self.history if item.transition == "disinhibitory_write")
         erases = sum(1 for item in self.history if item.transition == "reinhibitory_erase")
         unjustified_switches = sum(
@@ -523,12 +575,37 @@ class SplitAttractorWM:
         )
         tracking_steps = sum(1 for item in self.history if item.gate == 0)
         latched_steps = sum(1 for item in self.history if item.gate == 1)
+        live_steps = sum(
+            1 for item in self.history if item.pfg_summary.get("has_live_evidence")
+        )
+        live_latched_steps = sum(
+            1
+            for item in self.history
+            if item.gate == 1 and item.pfg_summary.get("has_live_evidence")
+        )
+        diagnostic_evidence_steps = sum(
+            1 for item in self.history if item.pfg_summary.get("has_diagnostic_evidence")
+        )
         noise_top1_filtered_steps = sum(
             1 for item in self.history if item.pfg_summary.get("noise_top1_filtered")
         )
+        gate_open_rate = round(latched_steps / total, 4) if total else 0.0
+        live_gate_open_rate = (
+            round(live_latched_steps / live_steps, 4) if live_steps else 0.0
+        )
+        retraction_rate = round(erases / writes, 4) if writes else 0.0
+        noise_top1_filtered_rate = (
+            round(noise_top1_filtered_steps / total, 4) if total else 0.0
+        )
+        if total >= 3 and writes == 0 and diagnostic_evidence_steps >= 1:
+            gate_health_status = "always_closed_warning"
+        elif live_steps >= 4 and live_gate_open_rate >= 0.95 and erases == 0 and diagnostic_evidence_steps == 0:
+            gate_health_status = "always_open_warning"
+        else:
+            gate_health_status = "healthy"
         return {
             "mode": self.mode,
-            "total_steps": len(self.history),
+            "total_steps": total,
             "disinhibitory_writes": writes,
             "reinhibitory_erases": erases,
             "unjustified_switches": unjustified_switches,
@@ -540,5 +617,57 @@ class SplitAttractorWM:
             ),
             "tracking_steps": tracking_steps,
             "latched_steps": latched_steps,
+            "live_steps": live_steps,
+            "diagnostic_evidence_steps": diagnostic_evidence_steps,
+            "gate_open_rate": gate_open_rate,
+            "live_gate_open_rate": live_gate_open_rate,
+            "retraction_rate": retraction_rate,
             "noise_top1_filtered_steps": noise_top1_filtered_steps,
+            "noise_top1_filtered_rate": noise_top1_filtered_rate,
+            "stagnation_threshold": self.stagnation_threshold,
+            "gate_health_status": gate_health_status,
         }
+
+
+class DiagnosticStateBuffer:
+    """Retains the latest unresolved failure anchor alongside recent step observations.
+
+    Prevents routine inspection commands (e.g., two consecutive file reads) from
+    evicting the active diagnostic failure trace out of a fixed 2-step sliding window.
+    """
+
+    def __init__(self, *, max_recent: int = 2, max_chars: int = 16000) -> None:
+        self.max_recent = max(1, int(max_recent))
+        self.max_chars = max(1000, int(max_chars))
+        self.recent_observations: list[str] = []
+        self.active_failure_anchor: str = ""
+        self.active_error_signature: str = ""
+
+    def record(
+        self,
+        observation: str,
+        *,
+        is_diagnostic_failure: bool = False,
+        resolved: bool = False,
+    ) -> None:
+        clipped = observation[-10000:]
+        self.recent_observations.append(clipped)
+        if len(self.recent_observations) > self.max_recent:
+            self.recent_observations = self.recent_observations[-self.max_recent :]
+        if resolved:
+            self.active_failure_anchor = ""
+            self.active_error_signature = ""
+        elif is_diagnostic_failure:
+            self.active_failure_anchor = clipped[-6000:]
+            self.active_error_signature = extract_error_signature(clipped)
+
+    def render_window(self) -> str:
+        parts: list[str] = []
+        if self.active_failure_anchor and self.active_failure_anchor not in "\n".join(
+            self.recent_observations
+        ):
+            parts.append(
+                "METACORSI_UNRESOLVED_FAILURE_ANCHOR\n" + self.active_failure_anchor
+            )
+        parts.extend(self.recent_observations)
+        return "\n".join(parts)[-self.max_chars :]

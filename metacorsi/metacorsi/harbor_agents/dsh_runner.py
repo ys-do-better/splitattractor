@@ -52,10 +52,16 @@ def main() -> None:
                        "competitive_v18", "bridge_v19", "evidence_gated_v20",
                        "failure_locked_v21", "soft_grounding_v22", "modular_reverse_v23",
                        "split_attractor_v24", "naive_latch_v24",
-                       "split_attractor_v25_lenient",
+                       "split_attractor_v25_lenient", "local_only_v25",
+                       "v25_ablate_no_diag_gate", "v25_ablate_no_prefilter",
+                       "v25_ablate_no_downweight",
                        "sleep_consolidation_v24", "predictive_coding_v24", "engram_ensemble_v24",
                    ), default="full_v1",
                    help="abstract/grounding rendering and activation policy")
+    p.add_argument("--benchmark", default="",
+                   help="optional benchmark profile name (deepswe, swe_bench, terminal_bench, appworld, hotpotqa, searchqa, alfworld, tau2)")
+    p.add_argument("--allow-cross-benchmark", action="store_true",
+                   help="permit validated/transferable abstractions to transfer across benchmark namespaces")
     p.add_argument("--memory-strategy", choices=(
                        "v23_modular", "anthropic_search_notes", "anthropic_dreaming",
                        "memtree_collapsed", "memtree_traversal", "cls_dual_store",
@@ -143,6 +149,10 @@ def main() -> None:
                 "PYTHONPATH": os.pathsep.join((str(root), str(root / "vendor" / "rca-repair"),
                                                 env.get("PYTHONPATH", ""))),
                 "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"})
+    if args.benchmark:
+        env["METACORSI_BENCHMARK"] = args.benchmark
+    if args.allow_cross_benchmark:
+        env["METACORSI_ALLOW_CROSS_BENCHMARK"] = "1"
     if materialize_patch:
         env["METACORSI_DSH_MATERIALIZE_PATCH"] = str(materialize_patch)
     if args.disable_candidate_replay:

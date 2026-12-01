@@ -106,10 +106,17 @@ class MemoryRuntime:
     def receipt(self):
         return {
             "type": "MetaCoRSIMemory",
-            "strategy": "cls_dual_store",
-            "policy": "modular_reverse_v23",
+            "strategy": self.grounding.get(
+                "memory_strategy",
+                self.target.config.get("memory_strategy", "cls_dual_store"),
+            ),
+            "policy": self.grounding.get(
+                "ltm_policy",
+                self.target.config.get("ltm_policy", "modular_reverse_v23"),
+            ),
             "version": self.grounding["version"],
             "groundings": self.grounding["groundings"],
+            "split_attractor_metrics": self.grounding.get("split_attractor_metrics"),
             "initial_evidence": self.evidence,
             "initial_retrieval": self.grounding["prompt"],
             "working_memory": self.grounding.get("working_memory"),
@@ -222,6 +229,10 @@ class MetaCoRSIMiniAgent(MiniAgent):
                 "task_id": task.task_id,
                 "question": task.question,
                 "evidence": evidence,
+                "ltm_policy": self.config.get("ltm_policy", "modular_reverse_v23"),
+                "memory_strategy": self.config.get("memory_strategy", "cls_dual_store"),
+                "benchmark": self.config.get("benchmark") or getattr(task, "benchmark", ""),
+                "allow_cross_benchmark": bool(self.config.get("allow_cross_benchmark", False)),
             },
         )
         return MemoryRuntime(self, task, memory, grounding, evidence)

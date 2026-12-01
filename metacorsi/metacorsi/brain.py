@@ -11,11 +11,13 @@ from .cognition import PerceptionCompiler, WorkingMemory
 from .contracts import FailureEvidence, RCADiagnosis, RegressionPlan, TestResult
 from .generator import AgentGenerator, GeneratedAgent
 from .knowledge import K7SkillRouter
+from .knowledge.domain_profiles import get_domain_profile, infer_benchmark_name
 from .knowledge.engram_ensemble import EngramEnsembleMemory
 from .knowledge.grounding import GroundedKnowledgeGraph
 from .knowledge.indexed_ltm import (GroundingRecord, IndexedLTM,
                                     render_grounded_application,
-                                    render_split_attractor_directive)
+                                    render_split_attractor_directive,
+                                    split_attractor_policy_flags)
 from .knowledge.predictive_coding import PredictiveCodingMemory
 from .knowledge.sleep_consolidation import SleepConsolidationMemory
 from .knowledge.split_attractor import SplitAttractorStepResult, SplitAttractorWM
@@ -46,10 +48,16 @@ class MetaCoRSIBrain:
 
     def __init__(self, knowledge: KnowledgeSystem | None = None,
                  control_mode: str = "rca_with_regression_gates",
-                 knowledge_path: Path | None = None) -> None:
+                 knowledge_path: Path | None = None,
+                 *,
+                 benchmark: str | None = None,
+                 max_steps: int | None = None,
+                 allow_cross_benchmark: bool | None = None) -> None:
         if control_mode not in {"rca_only", "rca_with_regression_gates"}:
             raise ValueError(f"unsupported control_mode: {control_mode}")
         self.control_mode = control_mode
+        self.benchmark = benchmark or os.environ.get("METACORSI_BENCHMARK") or None
+        self.allow_cross_benchmark = allow_cross_benchmark
         self.knowledge = knowledge or KnowledgeSystem()
         self.ltm = (VersionedKnowledgeStore.from_file(knowledge_path)
                     if knowledge_path and knowledge_path.exists()
@@ -70,13 +78,15 @@ class MetaCoRSIBrain:
             )
         self.last_groundings: tuple[GroundingRecord, ...] = ()
         self.ltm_policy = os.environ.get("METACORSI_LTM_POLICY", "full_v1")
-        if self.ltm_policy == "naive_latch_v24":
-            sa_mode = "naive"
-        elif self.ltm_policy == "split_attractor_v25_lenient":
-            sa_mode = "lenient"
-        else:
-            sa_mode = "sa"
-        self.split_attractor = SplitAttractorWM(mode=sa_mode)
+        sa_flags = split_attractor_policy_flags(self.ltm_policy)
+        profile = get_domain_profile(infer_benchmark_name("", self.benchmark))
+        self.split_attractor = SplitAttractorWM(
+            mode=sa_flags["mode"],
+            max_steps=max_steps,
+            stagnation_ratio=profile.default_stagnation_ratio,
+            filter_matched_first=sa_flags["use_prefilter"],
+            require_diagnostic_evidence=sa_flags["use_diag_gate"],
+        )
         self.predictive_coding = PredictiveCodingMemory(self.indexed_ltm)
         self.working_memory: WorkingMemory | None = None
         self.knowledge.version = self.ltm.active.version
@@ -90,13 +100,16 @@ class MetaCoRSIBrain:
 
     def evolved_knowledge_prompt(self, task_text: str, limit: int = 8,
                                  task_id: str = "",
-                                 repository_evidence: str = "") -> str:
+                                 repository_evidence: str = "",
+                                 benchmark: str | None = None) -> str:
         bundle, groundings = self.indexed_ltm.ground(
             task_id=task_id,
             task_text=task_text,
             repository_evidence=repository_evidence,
             limit=limit,
             policy=self.ltm_policy,
+            benchmark=benchmark or self.benchmark,
+            allow_cross_benchmark=self.allow_cross_benchmark,
         )
         self.last_groundings = groundings
         return render_grounded_application(bundle, groundings, self.ltm_policy)
@@ -115,14 +128,22 @@ class MetaCoRSIBrain:
         stagnation_steps: int = 0,
         ordinary_command_failure: bool = False,
         limit: int = 14,
+        benchmark: str | None = None,
+        allow_cross_benchmark: bool | None = None,
     ) -> tuple[str, SplitAttractorStepResult]:
-        """Advance V24 Split-Attractor Working Memory by one step and render context."""
+        """Advance V24/V25 Split-Attractor Working Memory by one step and render context."""
         bundle, signals, pfg_summary = self.indexed_ltm.score_candidates(
             task_id=task_id,
             task_text=task_text,
             repository_evidence=repository_evidence,
             limit=limit,
             policy=self.ltm_policy,
+            benchmark=benchmark or self.benchmark,
+            allow_cross_benchmark=(
+                self.allow_cross_benchmark
+                if allow_cross_benchmark is None
+                else allow_cross_benchmark
+            ),
         )
         live_flag = (
             bool(repository_evidence.strip())
@@ -136,6 +157,7 @@ class MetaCoRSIBrain:
             explicit_counterevidence=explicit_counterevidence,
             stagnation_steps=stagnation_steps,
             ordinary_command_failure=ordinary_command_failure,
+            error_signature=pfg_summary.get("error_signature"),
             pfg_summary=pfg_summary,
         )
         self.last_groundings = (

@@ -225,6 +225,8 @@ class MetaCoRSITarget(Agent):
                     "timeout": self.config.get("timeout", 5400),
                     "ltm_policy": self.config.get("ltm_policy", "modular_reverse_v23"),
                     "memory_strategy": self.config.get("memory_strategy", "cls_dual_store"),
+                    "benchmark": self.config.get("benchmark") or getattr(task, "benchmark", ""),
+                    "allow_cross_benchmark": bool(self.config.get("allow_cross_benchmark", False)),
                 }
                 try:
                     with (output / "native.log").open("wb") as log:

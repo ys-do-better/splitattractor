@@ -218,6 +218,16 @@ async def run(data):
             "METACORSI_CONTROL_MODE": data.get("control_mode", "rca_only"),
             "METACORSI_LTM_POLICY": data.get("ltm_policy", "modular_reverse_v23"),
             "METACORSI_MEMORY_STRATEGY": data.get("memory_strategy", "cls_dual_store"),
+            **(
+                {"METACORSI_BENCHMARK": str(data["benchmark"])}
+                if data.get("benchmark")
+                else {}
+            ),
+            **(
+                {"METACORSI_ALLOW_CROSS_BENCHMARK": "1"}
+                if data.get("allow_cross_benchmark")
+                else {}
+            ),
             "DSH_TELEMETRY_MODE": "DISABLED",
         }
     )
@@ -447,8 +457,19 @@ def memory_operation(operation, data):
         METACORSI_LTM_POLICY=data.get("ltm_policy", "modular_reverse_v23"),
         METACORSI_MEMORY_STRATEGY=data.get("memory_strategy", "cls_dual_store"),
     )
+    if data.get("benchmark"):
+        os.environ["METACORSI_BENCHMARK"] = str(data["benchmark"])
+    if data.get("allow_cross_benchmark"):
+        os.environ["METACORSI_ALLOW_CROSS_BENCHMARK"] = "1"
     brain = MetaCoRSIBrain(
-        control_mode="rca_only", knowledge_path=memory / "current.json"
+        control_mode="rca_only",
+        knowledge_path=memory / "current.json",
+        benchmark=data.get("benchmark") or None,
+        allow_cross_benchmark=(
+            bool(data["allow_cross_benchmark"])
+            if "allow_cross_benchmark" in data
+            else None
+        ),
     )
     if operation == "ground":
         # The native store uses the unqualified task slug for episodic retrieval.
@@ -457,6 +478,7 @@ def memory_operation(operation, data):
             data["question"],
             task_id=task_id,
             repository_evidence=data["evidence"],
+            benchmark=data.get("benchmark") or None,
         )
         generated = brain.generate_agent("dsh", task_id, data["question"])
         return {
@@ -467,6 +489,9 @@ def memory_operation(operation, data):
             "working_memory": generated.working_memory.receipt(),
             "processor_policy": generated.processor_policy,
             "groundings": brain.grounding_receipt(),
+            "split_attractor_metrics": brain.split_attractor.metrics(),
+            "ltm_policy": brain.ltm_policy,
+            "memory_strategy": os.environ.get("METACORSI_MEMORY_STRATEGY", "cls_dual_store"),
             "version": brain.ltm.active.version,
         }
     diagnosis = brain.analyze(
