@@ -17,7 +17,9 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-WORKSPACE = Path("/Users/yanshi/Downloads/metacorsi")
+# Repo root, derived from this file (<repo>/metacorsi/scripts/...) so the tree
+# can be relocated without editing absolute paths.
+WORKSPACE = Path(__file__).resolve().parents[2]
 PROJECT = WORKSPACE / "metacorsi"
 RSI = Path("/Users/yanshi/软件学院/RSI")
 PY = RSI / "baseline" / "metacorsi" / ".venv" / "bin" / "python"
