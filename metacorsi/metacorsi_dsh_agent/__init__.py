@@ -629,6 +629,9 @@ class AgentHarness(BaseAgent):
                 elif sa_step.transition == "reinhibitory_erase":
                     sa_edited_since_latch = False
                     sa_stagnation_steps = 0
+                    # Clear consumed failure evidence so the next routine file read
+                    # cannot immediately re-open an unrelated runner-up schema.
+                    sa_diagnostic_buffer.clear_anchor(clear_recent=True)
                 if sa_step.active_grounding is not None:
                     active_grounding_receipt = [sa_step.active_grounding.json()]
                 elif sa_step.transition == "reinhibitory_erase":

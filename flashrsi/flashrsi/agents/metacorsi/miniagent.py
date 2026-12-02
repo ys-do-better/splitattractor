@@ -90,6 +90,8 @@ class MemoryRuntime:
         self.active_groundings = list(grounding.get("groundings") or ())
         self._recent_observations = []
         self._active_failure_anchor = ""
+        self._anchor_age = 0
+        self._anchor_ttl = 2
         self._edited_since_latch = False
         self._stagnation_steps = 0
 
@@ -236,6 +238,7 @@ class MemoryRuntime:
             if test_passed:
                 self._stagnation_steps = 0
                 self._active_failure_anchor = ""
+                self._anchor_age = 0
             elif explicit_counter or (is_diag_failure and gate_active):
                 self._stagnation_steps += 1
 
@@ -246,8 +249,14 @@ class MemoryRuntime:
             self._recent_observations.append(clipped)
             if len(self._recent_observations) > 2:
                 self._recent_observations = self._recent_observations[-2:]
-            if is_diag_failure:
+            if test_failed or has_generic_diag:
                 self._active_failure_anchor = clipped[-6000:]
+                self._anchor_age = 0
+            elif self._active_failure_anchor:
+                self._anchor_age += 1
+                if self._anchor_age > self._anchor_ttl:
+                    self._active_failure_anchor = ""
+                    self._anchor_age = 0
 
             live_window = self._render_diagnostic_window()
             step_payload = await self.target.native(
@@ -276,6 +285,9 @@ class MemoryRuntime:
             elif transition == "reinhibitory_erase":
                 self._edited_since_latch = False
                 self._stagnation_steps = 0
+                self._active_failure_anchor = ""
+                self._anchor_age = 0
+                self._recent_observations.clear()
             if step_payload.get("groundings"):
                 self.active_groundings = list(step_payload["groundings"])
             elif transition == "reinhibitory_erase":

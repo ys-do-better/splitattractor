@@ -24,6 +24,8 @@ class DomainProfile:
     default_stagnation_ratio: float = 0.08
     max_residual_novel: float = 0.28
     max_residual_known: float = 0.12
+    max_stagnation_steps: int | None = None
+    strict_v25_code_gate: bool = False
 
     def has_diagnostic_evidence(self, text: str) -> bool:
         if not text or not text.strip():
@@ -67,13 +69,35 @@ _CODE_CAPABILITIES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("concurrency-io", ("thread", "lock", "deadlock", "race", "stream", "socket", "buffer", "timeout")),
 )
 
+# Pure V25-Lenient (8d659a0) lean causal cues for DeepSWE: avoids high-frequency
+# traceback tokens like "none", "null", "build", "handler", "legacy" that cause
+# widespread false-positive locus matches on routine code failures.
+_DEEPSWE_CAUSAL_CUES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("normalization", ("normalize", "normalization", "tokenize", "canonical")),
+    ("dispatch-registration", ("dispatch", "register", "registration", "export", "public")),
+    ("state-propagation", ("state", "context", "propagate", "recursive", "scope")),
+    ("boundary-decision", ("boundary", "edge", "implicit", "precedence")),
+    ("validation-preservation", ("validate", "validation", "regression", "preserve", "compatibility")),
+    ("materialization", ("patch", "materialize", "checkpoint", "implementation")),
+)
+
 _CODE_CAUSAL_CUES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("normalization", ("normalize", "normalization", "tokenize", "canonical", "canonicalize", "escape")),
-    ("dispatch-registration", ("dispatch", "register", "registration", "export", "public", "route", "handler")),
-    ("state-propagation", ("state", "context", "propagate", "recursive", "scope", "inherit", "session")),
-    ("boundary-decision", ("boundary", "edge", "implicit", "precedence", "off-by-one", "overflow", "null", "none")),
-    ("validation-preservation", ("validate", "validation", "regression", "preserve", "compatibility", "legacy", "constraint")),
-    ("materialization", ("patch", "materialize", "checkpoint", "implementation", "compile", "build")),
+    ("normalization", ("normalize", "normalization", "tokenize", "canonical", "canonicalize")),
+    ("dispatch-registration", ("dispatch", "register", "registration", "export", "public", "route")),
+    ("state-propagation", ("state", "context", "propagate", "recursive", "scope", "inherit")),
+    ("boundary-decision", ("boundary", "edge", "implicit", "precedence", "off-by-one", "overflow")),
+    ("validation-preservation", ("validate", "validation", "regression", "preserve", "compatibility")),
+    ("materialization", ("patch", "materialize", "checkpoint", "implementation", "compile")),
+)
+
+_DEEPSWE_DIAGNOSTIC_PATTERNS: tuple[re.Pattern[str], ...] = (
+    _HARNESS_MARKERS,
+    re.compile(
+        r"(?:^|\n)\s*(?:Traceback \(most recent call last\):|AssertionError\b|TypeError:|"
+        r"ValueError:|KeyError:|AttributeError:|RuntimeError:|ImportError:|SyntaxError:|"
+        r"FAILED\b|FAIL:|--- FAIL:|E\s+assert\b|panic:|error\[E\d+\]:)",
+        re.M,
+    ),
 )
 
 _CODE_DIAGNOSTIC_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -251,12 +275,14 @@ _PROFILES: dict[str, DomainProfile] = {
         benchmark="deepswe",
         family="code",
         capability_patterns=_CODE_CAPABILITIES,
-        causal_cues=_CODE_CAUSAL_CUES,
-        diagnostic_patterns=_CODE_DIAGNOSTIC_PATTERNS,
+        causal_cues=_DEEPSWE_CAUSAL_CUES,
+        diagnostic_patterns=_DEEPSWE_DIAGNOSTIC_PATTERNS,
         symbol_patterns=_CODE_SYMBOL_PATTERNS,
         default_stagnation_ratio=0.08,
         max_residual_novel=0.28,
         max_residual_known=0.12,
+        max_stagnation_steps=2,
+        strict_v25_code_gate=True,
     ),
     "swe_bench": DomainProfile(
         benchmark="swe_bench",
@@ -525,6 +551,8 @@ def extract_error_signature(text: str) -> str:
     # repeated failures hash identically while genuinely new failures differ.
     normalized = re.sub(r"0x[0-9a-fA-F]+", "<addr>", sample)
     normalized = re.sub(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}\S*", "<ts>", normalized)
+    normalized = re.sub(r"\bline\s+\d+\b", "line <line>", normalized, flags=re.I)
+    normalized = re.sub(r"(?<=:)\d+(?=(?::|\s|$))", "<line>", normalized)
     normalized = re.sub(r"\s+", " ", normalized).strip()[:240]
     return normalized
 
@@ -534,11 +562,13 @@ def budget_stagnation_threshold(
     *,
     ratio: float = 0.08,
     default: int = 2,
+    max_cap: int | None = None,
 ) -> int:
-    """Normalize stagnation threshold to step budget (e.g., 8% of budget, clamped to [1, 4])."""
+    """Normalize stagnation threshold to step budget (e.g., 8% of budget, clamped to [1, cap])."""
+    cap = 4 if max_cap is None else max(1, int(max_cap))
     if max_steps is None or max_steps <= 0:
-        return max(1, int(default))
-    return max(1, min(4, int(round(max_steps * ratio))))
+        return max(1, min(cap, int(default)))
+    return max(1, min(cap, int(round(max_steps * ratio))))
 
 
 __all__ = [

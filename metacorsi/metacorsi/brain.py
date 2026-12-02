@@ -84,6 +84,7 @@ class MetaCoRSIBrain:
             mode=sa_flags["mode"],
             max_steps=max_steps,
             stagnation_ratio=profile.default_stagnation_ratio,
+            max_stagnation_steps=profile.max_stagnation_steps,
             filter_matched_first=sa_flags["use_prefilter"],
             require_diagnostic_evidence=sa_flags["use_diag_gate"],
         )

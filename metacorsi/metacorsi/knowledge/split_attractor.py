@@ -124,6 +124,7 @@ class SplitAttractorWM:
         stagnation_threshold: int | None = None,
         max_steps: int | None = None,
         stagnation_ratio: float = 0.08,
+        max_stagnation_steps: int | None = None,
         filter_matched_first: bool | None = None,
         require_diagnostic_evidence: bool | None = None,
     ) -> None:
@@ -141,7 +142,10 @@ class SplitAttractorWM:
             self.stagnation_threshold = max(1, int(stagnation_threshold))
         else:
             self.stagnation_threshold = budget_stagnation_threshold(
-                max_steps, ratio=stagnation_ratio, default=2
+                max_steps,
+                ratio=stagnation_ratio,
+                default=2,
+                max_cap=max_stagnation_steps,
             )
         self.filter_matched_first = (
             (mode == "lenient")
@@ -748,12 +752,28 @@ class DiagnosticStateBuffer:
     evicting the active diagnostic failure trace out of a fixed 2-step sliding window.
     """
 
-    def __init__(self, *, max_recent: int = 2, max_chars: int = 16000) -> None:
+    def __init__(
+        self,
+        *,
+        max_recent: int = 2,
+        max_chars: int = 16000,
+        anchor_ttl: int = 2,
+    ) -> None:
         self.max_recent = max(1, int(max_recent))
         self.max_chars = max(1000, int(max_chars))
+        self.anchor_ttl = max(0, int(anchor_ttl))
         self.recent_observations: list[str] = []
         self.active_failure_anchor: str = ""
         self.active_error_signature: str = ""
+        self._steps_since_anchor: int = 0
+
+    def clear_anchor(self, *, clear_recent: bool = False) -> None:
+        """Clear consumed failure anchor (e.g., right after reinhibitory_erase)."""
+        self.active_failure_anchor = ""
+        self.active_error_signature = ""
+        self._steps_since_anchor = 0
+        if clear_recent:
+            self.recent_observations.clear()
 
     def record(
         self,
@@ -767,11 +787,15 @@ class DiagnosticStateBuffer:
         if len(self.recent_observations) > self.max_recent:
             self.recent_observations = self.recent_observations[-self.max_recent :]
         if resolved:
-            self.active_failure_anchor = ""
-            self.active_error_signature = ""
+            self.clear_anchor()
         elif is_diagnostic_failure:
             self.active_failure_anchor = clipped[-6000:]
             self.active_error_signature = extract_error_signature(clipped)
+            self._steps_since_anchor = 0
+        elif self.active_failure_anchor:
+            self._steps_since_anchor += 1
+            if self._steps_since_anchor > self.anchor_ttl:
+                self.clear_anchor()
 
     def render_window(self) -> str:
         parts: list[str] = []
@@ -788,6 +812,8 @@ class DiagnosticStateBuffer:
         return {
             "max_recent": self.max_recent,
             "max_chars": self.max_chars,
+            "anchor_ttl": self.anchor_ttl,
+            "steps_since_anchor": self._steps_since_anchor,
             "recent_observations": list(self.recent_observations),
             "active_failure_anchor": self.active_failure_anchor,
             "active_error_signature": self.active_error_signature,
@@ -801,3 +827,4 @@ class DiagnosticStateBuffer:
         ][-self.max_recent :]
         self.active_failure_anchor = str(payload.get("active_failure_anchor") or "")
         self.active_error_signature = str(payload.get("active_error_signature") or "")
+        self._steps_since_anchor = int(payload.get("steps_since_anchor", 0))

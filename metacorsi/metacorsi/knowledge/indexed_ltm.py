@@ -1336,15 +1336,16 @@ class IndexedLTM:
         evidence_query = set(knowledge_tags(live_text)) if live_text else set()
 
         cap_patterns = (
-            profile.capability_patterns
-            if (use_v25 or active_benchmark != "deepswe")
-            else CAPABILITY_PATTERNS
+            CAPABILITY_PATTERNS
+            if active_benchmark == "deepswe"
+            else profile.capability_patterns
         )
         cues_table = (
-            profile.causal_cues
-            if (use_v25 or active_benchmark != "deepswe")
-            else _CAUSAL_CUES
+            _CAUSAL_CUES
+            if active_benchmark == "deepswe"
+            else profile.causal_cues
         )
+        strict_code_gate = bool(profile.strict_v25_code_gate)
 
         task_affinities = _situation_capability_affinities(task_id, task_text, cap_patterns)
         live_affinities = _capability_affinities(live_text, cap_patterns) if live_text else {}
@@ -1620,10 +1621,21 @@ class IndexedLTM:
                 specificity=specificity,
                 status_ok=abstract.status in {"validated", "transferable"},
             )
-            if locus_in_live and (len(matched_cues) >= 1 or confirmed_failure or (use_v25 and has_diagnostic_evidence)):
-                # Cross-capability causal bridge: when live evidence confirms the
-                # exact causal locus and cues, allow causal resonance to reach
-                # the disinhibition threshold even if the capability label differs.
+            if strict_code_gate:
+                if locus_in_live and (len(matched_cues) >= 1 or confirmed_failure):
+                    # Preserve pure V25-Lenient (8d659a0) DeepSWE causal bridge:
+                    # only confirmed test failures receive the 0.45 trigger floor,
+                    # preventing ordinary error traces from auto-opening unrelated schemas.
+                    causal_bridge = (
+                        0.34 * causal_score
+                        + 0.26 * max(trigger_score, 0.45 if confirmed_failure else 0.0)
+                        + 0.20 * cap_score
+                        + 0.10 * source_score
+                        + 0.10 * feedback_score
+                    )
+                    u_score = max(u_score, min(1.0, causal_bridge))
+            elif locus_in_live and (len(matched_cues) >= 1 or confirmed_failure or (use_v25 and has_diagnostic_evidence)):
+                # Cross-capability causal bridge for open/multi-benchmark domains.
                 eff_trigger = max(
                     trigger_score,
                     0.45 if (confirmed_failure or (use_v25 and has_diagnostic_evidence)) else 0.0,
@@ -1656,12 +1668,19 @@ class IndexedLTM:
 
             # Applicability condition matching: trigger signal in live evidence
             # must match at least one discriminative cue or confirmed causal locus.
-            cap_or_causal_aligned = (
-                live_cap_score >= 0.35
-                or task_affinities.get(abstract.capability, 0.0) >= 0.5
-                or (locus_in_live and (cap_score >= 0.25 or confirmed_failure or (use_v25 and has_diagnostic_evidence)))
-                or (use_v25 and has_diagnostic_evidence and semantic_sim >= 0.45 and len(matched_cues) >= 2)
-            )
+            if strict_code_gate:
+                cap_or_causal_aligned = (
+                    live_cap_score >= 0.35
+                    or task_affinities.get(abstract.capability, 0.0) >= 0.5
+                    or (locus_in_live and (cap_score >= 0.25 or confirmed_failure))
+                )
+            else:
+                cap_or_causal_aligned = (
+                    live_cap_score >= 0.35
+                    or task_affinities.get(abstract.capability, 0.0) >= 0.5
+                    or (locus_in_live and (cap_score >= 0.25 or confirmed_failure or (use_v25 and has_diagnostic_evidence)))
+                    or (use_v25 and has_diagnostic_evidence and semantic_sim >= 0.45 and len(matched_cues) >= 2)
+                )
             # When the task already has a verified exact-task Fast Delta recipe or
             # a reflected same-task near-miss invariant in Working Memory, keep
             # cross-task schemas inhibited unless a confirmed test failure requires
@@ -1683,30 +1702,56 @@ class IndexedLTM:
                 # never open the gate on bare lexical overlap alone. Require concrete
                 # diagnostic/failure evidence AND live causal/semantic alignment.
                 if use_diag_gate:
-                    structural_cue_ok = (
-                        (confirmed_failure and locus_in_live)
-                        or (
-                            has_diagnostic_evidence
-                            and locus_in_live
-                            and (
-                                len(matched_cues) >= 2
-                                or (len(matched_cues) >= 1 and (live_cap_score >= 0.25 or cap_score >= 0.35 or bool(live_symbols)))
+                    if strict_code_gate:
+                        # Pure V25-Lenient (8d659a0) DeepSWE structural support:
+                        # confirmed test failures allow cross-capability transfer on a
+                        # live causal locus; non-test error traces require either >=2
+                        # discriminative cues with capability alignment or an explicit
+                        # RCA directive with live symbols and capability alignment.
+                        structural_cue_ok = (
+                            (confirmed_failure and locus_in_live)
+                            or (len(matched_cues) >= 2 and (live_cap_score >= 0.25 or cap_score >= 0.35))
+                            or (
+                                has_rca_directive
+                                and locus_in_live
+                                and len(matched_cues) >= 1
+                                and bool(live_symbols)
+                                and (live_cap_score >= 0.25 or cap_score >= 0.35)
                             )
                         )
-                        or (
-                            has_diagnostic_evidence
-                            and semantic_sim >= 0.45
-                            and len(matched_cues) >= 2
+                        condition_matched = (
+                            bool(live_text)
+                            and has_diagnostic_evidence
+                            and locus_in_live
+                            and cap_or_causal_aligned
+                            and fast_delta_allows_cross_task
+                            and structural_cue_ok
                         )
-                    )
-                    condition_matched = (
-                        bool(live_text)
-                        and has_diagnostic_evidence
-                        and (locus_in_live or (semantic_sim >= 0.45 and len(matched_cues) >= 2))
-                        and cap_or_causal_aligned
-                        and fast_delta_allows_cross_task
-                        and structural_cue_ok
-                    )
+                    else:
+                        structural_cue_ok = (
+                            (confirmed_failure and locus_in_live)
+                            or (
+                                has_diagnostic_evidence
+                                and locus_in_live
+                                and (
+                                    len(matched_cues) >= 2
+                                    or (len(matched_cues) >= 1 and (live_cap_score >= 0.25 or cap_score >= 0.35 or bool(live_symbols)))
+                                )
+                            )
+                            or (
+                                has_diagnostic_evidence
+                                and semantic_sim >= 0.45
+                                and len(matched_cues) >= 2
+                            )
+                        )
+                        condition_matched = (
+                            bool(live_text)
+                            and has_diagnostic_evidence
+                            and (locus_in_live or (semantic_sim >= 0.45 and len(matched_cues) >= 2))
+                            and cap_or_causal_aligned
+                            and fast_delta_allows_cross_task
+                            and structural_cue_ok
+                        )
                 else:
                     # Ablation arm: disable diagnostic evidence gate while keeping
                     # pre-filter and downweighting active.

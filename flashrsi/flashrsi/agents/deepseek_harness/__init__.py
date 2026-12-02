@@ -475,6 +475,8 @@ class DSHMemoryRuntime:
         self.active_groundings: list[dict] = list(grounding.get("groundings") or ())
         self._recent_observations: list[str] = []
         self._active_failure_anchor = ""
+        self._anchor_age = 0
+        self._anchor_ttl = 2
         self._edited_since_latch = False
         self._stagnation_steps = 0
         self.injection_bytes = len(self.prompt_context().encode("utf-8"))
@@ -521,6 +523,7 @@ class DSHMemoryRuntime:
         if test_passed:
             self._stagnation_steps = 0
             self._active_failure_anchor = ""
+            self._anchor_age = 0
         elif explicit_counter or (test_failed and gate_active):
             self._stagnation_steps += 1
 
@@ -533,8 +536,14 @@ class DSHMemoryRuntime:
         self._recent_observations.append(clipped)
         if len(self._recent_observations) > 2:
             self._recent_observations = self._recent_observations[-2:]
-        if test_failed or any_failed:
+        if test_failed:
             self._active_failure_anchor = clipped[-6000:]
+            self._anchor_age = 0
+        elif self._active_failure_anchor:
+            self._anchor_age += 1
+            if self._anchor_age > self._anchor_ttl:
+                self._active_failure_anchor = ""
+                self._anchor_age = 0
 
         parts = []
         joined_recent = "\n".join(self._recent_observations)
@@ -561,9 +570,15 @@ class DSHMemoryRuntime:
         self.grounding_history.append(step_res)
         self.split_attractor_metrics = step_payload.get("split_attractor_metrics")
         transition = step_res.get("transition")
-        if transition in {"disinhibitory_write", "reinhibitory_erase"}:
+        if transition == "disinhibitory_write":
             self._edited_since_latch = False
             self._stagnation_steps = 0
+        elif transition == "reinhibitory_erase":
+            self._edited_since_latch = False
+            self._stagnation_steps = 0
+            self._active_failure_anchor = ""
+            self._anchor_age = 0
+            self._recent_observations.clear()
         if step_payload.get("groundings"):
             self.active_groundings = list(step_payload["groundings"])
         elif transition == "reinhibitory_erase":

@@ -372,3 +372,67 @@ def test_v25_lenient_on_frozen_k29_blocks_lexical_opens_and_downweights_diagnost
     assert float(g.bindings["local_episode_weight"]) >= 0.72
     assert g.bindings["authority"] == "DIAGNOSTIC_HYPOTHESIS"
     assert g.materialization_protocol == ()
+
+
+def test_v26_preserves_pure_v25_deepswe_strictness_and_retraction_hygiene(tmp_path: Path, monkeypatch):
+    """Regression guard: multi-bench V26 additions must not loosen DeepSWE gating."""
+    from metacorsi.knowledge.domain_profiles import extract_error_signature
+    from metacorsi.knowledge.split_attractor import DiagnosticStateBuffer
+
+    # 1. Line-number shifts must normalize identically so stagnation erasure is not delayed
+    sig_a = extract_error_signature('File "src/foo.py", line 42\nsrc/foo.py:42: AssertionError: expected 1 got 2')
+    sig_b = extract_error_signature('File "src/foo.py", line 49\nsrc/foo.py:49: AssertionError: expected 1 got 2')
+    assert sig_a == sig_b and "<line>" in sig_a
+
+    # 2. DeepSWE retains 2-step stagnation threshold even under 42-step horizon
+    monkeypatch.setenv("METACORSI_LTM_POLICY", "split_attractor_v25_lenient")
+    ltm_local = _build_multi_schema_ltm()
+    store_path = tmp_path / "current.json"
+    VersionedKnowledgeStore(tuple(r.atom for r in ltm_local.records.values()), version=30).save_active(store_path)
+    ltm_local.commit(tmp_path / "ltm")
+    brain_swe = MetaCoRSIBrain(knowledge_path=store_path, max_steps=42)
+    assert brain_swe.split_attractor.stagnation_threshold == 2
+
+    # 3. DiagnosticStateBuffer expires stale anchor after TTL=2 non-failing steps and clears on erasure
+    buf = DiagnosticStateBuffer(max_recent=2, anchor_ttl=2)
+    buf.record("METACORSI_CONFIRMED_FAILURE_EVIDENCE\nAssertionError: mismatch", is_diagnostic_failure=True)
+    buf.record("cat a.py", is_diagnostic_failure=False)
+    buf.record("cat b.py", is_diagnostic_failure=False)
+    assert "METACORSI_UNRESOLVED_FAILURE_ANCHOR" in buf.render_window()
+    buf.record("cat c.py", is_diagnostic_failure=False)
+    assert "METACORSI_UNRESOLVED_FAILURE_ANCHOR" not in buf.render_window()
+
+    buf.record("METACORSI_CONFIRMED_FAILURE_EVIDENCE\nAssertionError: mismatch", is_diagnostic_failure=True)
+    buf.clear_anchor(clear_recent=True)
+    assert buf.render_window() == ""
+
+    # 4. Frozen k29: 7 common DeepSWE error logs (None/null/handler/legacy/build/escape/1-cue)
+    # must stay closed (0/7), matching pure V25-Lenient (8d659a0).
+    k29_root = Path(__file__).resolve().parents[1] / "knowledge" / "releases" / "k29_cls_nearmiss3" / "ltm"
+    if not (k29_root / "CURRENT.json").exists():
+        return
+    k29 = IndexedLTM.load(k29_root, expected_version=29)
+    noisy_cases = (
+        ("sqlfmt-create-table-ddl-formatting__t1", "format create table ddl statements",
+         "METACORSI_CONFIRMED_FAILURE_EVIDENCE\nsrc/sqlfmt/formatter.py:118\nAssertionError: expected check (price > 0) got None"),
+        ("obsidian-linter-auto-table-of-contents__t1", "auto table of contents marker handling",
+         "METACORSI_CONFIRMED_FAILURE_EVIDENCE\nsrc/rules/auto-toc.ts:88\nTypeError: Cannot read properties of null (reading 'handler')"),
+        ("bandit-structured-nosec-directives__t1", "structured nosec-begin and nosec-end directives",
+         "METACORSI_CONFIRMED_FAILURE_EVIDENCE\nbandit/core/manager.py:210\nAssertionError: legacy constraint failed for statement"),
+        ("anko-typed-variable-bindings__t1", "typed variable bindings parser and vm",
+         "vm/vm.go:95\nTypeError: parser expected int64 got string in boundary check"),
+        ("participle-grammar-conflict-analysis__t1", "grammar conflict analysis formatting",
+         "METACORSI_CONFIRMED_FAILURE_EVIDENCE\nconflict.go:40\nFAIL: build compile failed on String() output"),
+        ("python-statemachine-state-data-scoping__t1", "state data scoping in statemachine",
+         "statemachine/state.py:55\nRuntimeError: session inherit context lost for parser"),
+        ("pest-character-class-coalescing__t1", "character class coalescing in pest parser",
+         "METACORSI_CONFIRMED_FAILURE_EVIDENCE\nmeta/src/optimizer/mod.rs:80\nFAILED: escape sequence mismatch in error message"),
+    )
+    for tid, q, ev in noisy_cases:
+        _, g = k29.ground(
+            task_id=tid,
+            task_text=q,
+            repository_evidence=ev,
+            policy="split_attractor_v25_lenient",
+        )
+        assert g == (), f"DeepSWE regression: falsely opened on {tid}: {g}"
