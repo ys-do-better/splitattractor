@@ -254,7 +254,7 @@ async def _prepare_target(config, *, snapshot=None):
     if _supplied_context(config.benchmark):
         from flashrsi.integrations.supplied_context import bind
 
-        bind(target)
+        bind(target, benchmark_name=benchmark.name)
     if isinstance(benchmark, HotpotQA) and benchmark.mode == "fullwiki":
         from flashrsi.integrations.hotpotqa import bind
 
@@ -288,15 +288,18 @@ async def _prepare_target(config, *, snapshot=None):
     if isinstance(benchmark, (TerminalBench, SpreadsheetBench2)):
         from flashrsi.integrations.harbor import bind
 
-        bind(target)
+        bind(target, benchmark_name=benchmark.name)
     if isinstance(benchmark, DeepSWE):
         from flashrsi.integrations.deepswe import bind
 
         bind(target, benchmark)
-        if isinstance(target, (MetaCoRSITarget, MetaCoRSIMiniAgent)) or (
-            isinstance(target, DeepSeekHarness) and target.memory_enabled()
-        ):
+        if isinstance(target, MetaCoRSITarget):
             await target.check_native()
+    if isinstance(target, MetaCoRSIMiniAgent):
+        target.config.setdefault("benchmark", benchmark.name)
+        await target.check_native()
+    if isinstance(target, DeepSeekHarness) and target.memory_enabled():
+        await target.check_native()
     if isinstance(benchmark, JobBench):
         from flashrsi.integrations.jobbench import bind
 

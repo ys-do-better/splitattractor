@@ -4,11 +4,19 @@ import asyncio
 import json
 import math
 import posixpath
+from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 
-from harbor.agents.base import BaseAgent
+try:
+    from harbor.agents.base import BaseAgent
+except ImportError:  # pragma: no cover - allows non-Harbor benches without harbor extra
+
+    class BaseAgent:  # type: ignore[no-redef]
+        pass
+
 
 from flashrsi._records import _config_record
 from flashrsi.agents.miniagent import MiniAgent
@@ -27,6 +35,7 @@ class HostedTrial:
     task: object
     prompt: str
     trajectory: Trajectory | None = None
+    benchmark_name: str = ""
 
 
 def validate_resources(snapshot):
@@ -54,6 +63,53 @@ def validate_resources(snapshot):
             raise ValueError(
                 "Hosted MiniAgent resource layout does not match its component"
             )
+
+
+class DockerExecAdapter:
+    """Minimal Harbor-compatible environment adapter over `docker exec`."""
+
+    def __init__(
+        self,
+        docker_fn,
+        container: str,
+        *,
+        workdir: str = "/task",
+        shell_prefix: str = "",
+        env: Mapping[str, str] | None = None,
+    ):
+        self._docker = docker_fn
+        self._container = container
+        self._workdir = workdir
+        self._shell_prefix = shell_prefix.strip()
+        self._env = dict(env or {})
+
+    async def exec(
+        self,
+        command: str,
+        *,
+        cwd: str | None = None,
+        timeout_sec: float = 60,
+    ):
+        target_cwd = cwd or self._workdir
+        script = f"{self._shell_prefix}\n{command}" if self._shell_prefix else command
+        env_args = [arg for k, v in self._env.items() for arg in ("--env", f"{k}={v}")]
+        result = await self._docker(
+            "exec",
+            *env_args,
+            "--workdir",
+            target_cwd,
+            self._container,
+            "/bin/bash",
+            "-c",
+            script,
+            timeout=timeout_sec,
+            check=False,
+        )
+        return SimpleNamespace(
+            stdout=result.stdout or "",
+            stderr=result.stderr or "",
+            return_code=result.returncode,
+        )
 
 
 class HostedShell:
@@ -94,6 +150,86 @@ class HostedShell:
         )
 
 
+async def run_hosted_miniagent(
+    target: MiniAgent,
+    task: object,
+    prompt: str,
+    *,
+    shell=None,
+    extra_tools: Mapping | None = None,
+    benchmark_name: str = "",
+    force_answer: bool = False,
+) -> Trajectory:
+    """Execute bundled MiniAgent on the host with optional container shell and SA-WM."""
+    validate_resources(target.snapshot)
+    resolved_bench = (
+        benchmark_name
+        or target.config.get("benchmark")
+        or getattr(task, "benchmark", "")
+        or ""
+    )
+    async with _RUN_LOCK:
+        with TemporaryDirectory(prefix="flashrsi-hosted-miniagent-") as temporary:
+            with target.snapshot._export(full=True) as directory:
+                runtime = (
+                    await target.memory_runtime(
+                        task, directory, shell, benchmark_name=resolved_bench
+                    )
+                    if hasattr(target, "memory_runtime")
+                    else None
+                )
+
+                def configure_bundle(bundle):
+                    if shell is not None:
+                        bundle.extra_tools["shell"] = shell
+                    if extra_tools:
+                        for tool_name, tool_fn in extra_tools.items():
+                            bundle.extra_tools[tool_name] = tool_fn
+                    if runtime is not None:
+                        bundle.middlewares.append(runtime.middleware)
+
+                result = await asyncio.wait_for(
+                    run(
+                        prompt,
+                        workspace_dir=directory,
+                        runs_root=temporary,
+                        llm_config=dict(target.config["llm"]),
+                        max_turns=target.config.get("max_turns", 24),
+                        bundle_transform=configure_bundle,
+                        force_answer=force_answer,
+                    ),
+                    timeout=target.config.get("timeout", 1800),
+                )
+                success = result["stop_reason"] == "completed"
+                messages = [
+                    {
+                        "type": "RunConfig",
+                        "config": _config_record(target.config),
+                        "snapshot_id": target.snapshot.id,
+                    },
+                    *result["messages"],
+                ]
+                messages.append(
+                    {
+                        "type": "MiniAgentTermination",
+                        "reason": result["termination_reason"],
+                    }
+                )
+                if runtime is not None:
+                    messages.append(runtime.receipt())
+                return Trajectory(
+                    status="finished" if success else "error",
+                    output=result["answer"] if success else "",
+                    messages=tuple(messages),
+                    usage={
+                        "model_calls": result["usage"],
+                        "turns": result["turns"],
+                        "tool_calls": result["tool_calls"],
+                    },
+                    error_message=None if success else result["stop_reason"],
+                )
+
+
 class HostedMiniAgentBridge(BaseAgent):
     @staticmethod
     def name():
@@ -116,57 +252,11 @@ class HostedMiniAgentBridge(BaseAgent):
                 "Harbor did not provide an absolute task working directory"
             )
         shell = HostedShell(environment, workdir)
-        async with _RUN_LOCK:
-            with TemporaryDirectory(prefix="flashrsi-hosted-miniagent-") as temporary:
-                with target.snapshot._export(full=True) as directory:
-                    runtime = (
-                        await target.memory_runtime(trial.task, directory, shell)
-                        if hasattr(target, "memory_runtime")
-                        else None
-                    )
-
-                    def configure_bundle(bundle):
-                        bundle.extra_tools["shell"] = shell
-                        if runtime is not None:
-                            bundle.middlewares.append(runtime.middleware)
-
-                    result = await asyncio.wait_for(
-                        run(
-                            trial.prompt,
-                            workspace_dir=directory,
-                            runs_root=temporary,
-                            llm_config=dict(target.config["llm"]),
-                            max_turns=target.config.get("max_turns", 24),
-                            bundle_transform=configure_bundle,
-                            force_answer=False,
-                        ),
-                        timeout=target.config.get("timeout", 1800),
-                    )
-                    success = result["stop_reason"] == "completed"
-                    messages = [
-                        {
-                            "type": "RunConfig",
-                            "config": _config_record(target.config),
-                            "snapshot_id": target.snapshot.id,
-                        },
-                        *result["messages"],
-                    ]
-                    messages.append(
-                        {
-                            "type": "MiniAgentTermination",
-                            "reason": result["termination_reason"],
-                        }
-                    )
-                    if runtime is not None:
-                        messages.append(runtime.receipt())
-                    trial.trajectory = Trajectory(
-                        status="finished" if success else "error",
-                        output=result["answer"] if success else "",
-                        messages=tuple(messages),
-                        usage={
-                            "model_calls": result["usage"],
-                            "turns": result["turns"],
-                            "tool_calls": result["tool_calls"],
-                        },
-                        error_message=None if success else result["stop_reason"],
-                    )
+        trial.trajectory = await run_hosted_miniagent(
+            target,
+            trial.task,
+            trial.prompt,
+            shell=shell,
+            benchmark_name=getattr(trial, "benchmark_name", "") or "",
+            force_answer=False,
+        )

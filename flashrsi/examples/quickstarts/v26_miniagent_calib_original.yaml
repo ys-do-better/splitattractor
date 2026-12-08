@@ -1,0 +1,27 @@
+# Original MiniAgent calibration template on deepseek-v4.1-flash-1017 (zero evolution).
+# Override benchmark via --set benchmark.name=... / --set benchmark.dataset.config=...
+# Example (Terminal-Bench 2.0 calibration):
+#   flashrsi evaluate --config examples/quickstarts/v26_miniagent_calib_original.yaml \
+#     --snapshot <initial-snapshot.json>
+run:
+  output_dir: ../../runs/calib-miniagent-original-1017
+  seed: 42
+benchmark:
+  name: terminal_bench
+  version: "2.0"
+  dataset:
+    source: RUC-NLPIR/FlashRSI
+    revision: 5976205472dde244a54652715aec9b3bcc721fc7
+    config: terminal_bench_2_0
+  split: auto
+  seed: 42
+agent:
+  name: miniagent
+  max_turns: 100
+  timeout: 1800
+  llm:
+    model_name: deepseek-v4.1-flash-1017
+    base_url: https://api.deepseek.com
+    max_tokens: 16384
+    reasoning_effort: high
+    llm_max_retries: 2

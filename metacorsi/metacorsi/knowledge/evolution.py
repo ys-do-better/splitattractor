@@ -11,9 +11,10 @@ from typing import Iterable, Literal
 from ..io import atomic_json
 from ..rca.evolution import EvolutionDiagnosis, diagnose_verified_outcome
 from ..reflection import reflect_outcome
+from .domain_profiles import get_domain_profile, normalize_benchmark_name
 from .grounding import (GroundedKnowledgeGraph, abstraction_atom,
                         capability_family)
-from .indexed_ltm import GroundingRecord, IndexedLTM
+from .indexed_ltm import GroundingRecord, IndexedLTM, _profile_capability_family
 from .store import KnowledgeAtom, VersionedKnowledgeStore, knowledge_tags
 
 
@@ -36,6 +37,7 @@ class VerifiedEpisode:
     grounding_history: tuple[dict, ...] = ()
     execution_trace: str = ""
     implementation_blueprint: str = ""
+    benchmark: str = "deepswe"
 
 
 def _failed_tests(trial: Path) -> tuple[str, ...]:
@@ -211,9 +213,17 @@ def _changed_files(patch: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(re.findall(r"^\+\+\+ b/(.+)$", patch, re.M)))[:12]
 
 
-def _atom_id(task: str, kind: str, outcome: str, content: str) -> str:
+def _atom_id(
+    task: str,
+    kind: str,
+    outcome: str,
+    content: str,
+    benchmark: str = "deepswe",
+) -> str:
+    bench = normalize_benchmark_name(benchmark) or "deepswe"
+    safe_task = re.sub(r"\s+", "-", task.strip()) if bench != "deepswe" else task
     digest = hashlib.sha256(f"{task}|{kind}|{outcome}|{content}".encode()).hexdigest()[:12]
-    return f"deepswe.{task}.{outcome}.{kind.lower()}.{digest}"
+    return f"{bench}.{safe_task}.{outcome}.{kind.lower()}.{digest}"
 
 
 def diagnose_episode(ep: VerifiedEpisode) -> EvolutionDiagnosis:
@@ -226,8 +236,115 @@ def diagnose_episode(ep: VerifiedEpisode) -> EvolutionDiagnosis:
 
 
 def distill_episode(ep: VerifiedEpisode) -> tuple[KnowledgeAtom, ...]:
-    outcome = "pass" if ep.reward == 1 else "fail"
+    bench = normalize_benchmark_name(ep.benchmark) or "deepswe"
+    outcome = "pass" if ep.reward >= 1 else "fail"
     files = _changed_files(ep.patch)
+    if bench != "deepswe":
+        tag_text = " ".join(
+            (
+                bench,
+                ep.task,
+                ep.final_analysis,
+                ep.execution_trace,
+                ep.implementation_blueprint,
+                " ".join(files),
+                " ".join(ep.failed_tests[:3]),
+            )
+        )
+        tags = tuple(dict.fromkeys((bench, *knowledge_tags(tag_text)[:31])))
+        provenance = f"{bench} verifier:{ep.task}"
+        diagnosis = diagnose_episode(ep)
+        failures = "; ".join(ep.failed_tests[:3]) or "no named verifier failure"
+        trace = ep.execution_trace or ep.final_analysis
+        blueprint = ep.implementation_blueprint or (
+            f"files={', '.join(files)}" if files else f"benchmark={bench}"
+        )
+        atoms: list[KnowledgeAtom] = []
+        perception = _compact(
+            f"For {bench} task {ep.task}, inspect task contract, diagnostic signals, "
+            f"and verification boundary before closing. Outcome: reward={ep.reward:g}, "
+            f"root={diagnosis.root_kind}, evidence={failures}.",
+            700,
+        )
+        atoms.append(
+            KnowledgeAtom(
+                _atom_id(ep.task, "P", outcome, perception, benchmark=bench),
+                "P",
+                perception,
+                provenance,
+                1.0 if ep.reward >= 1 else 0.9,
+                tags,
+            )
+        )
+        if ep.reward >= 1:
+            memory = _compact(
+                f"Verified {bench} episode {ep.task}: reward={ep.reward:g}, "
+                f"steps={ep.steps}, blueprint={blueprint}.",
+                700,
+            )
+            reasoning = _compact(
+                f"Verified reasoning pattern for {bench} task {ep.task}: "
+                f"Blueprint: {blueprint}. Verified trajectory: "
+                f"{trace or 'inspect the contract, execute minimal actions, and verify outputs.'}",
+                1500,
+            )
+            fix = _compact(
+                f"Reusable verified procedure for {bench} task {ep.task}: "
+                f"Blueprint: {blueprint}. Semantic execution trace: {trace}",
+                1500,
+            )
+            safety = _compact(
+                f"Promotion evidence for {bench} task {ep.task} requires independent "
+                f"verifier score reward={ep.reward:g}; verify end-to-end state before closing.",
+                700,
+            )
+            for kind, content, confidence in (
+                ("M", memory, 1.0),
+                ("R", reasoning, 0.95),
+                ("F", fix, 1.0),
+                ("S", safety, 1.0),
+            ):
+                atoms.append(
+                    KnowledgeAtom(
+                        _atom_id(ep.task, kind, outcome, content, benchmark=bench),
+                        kind,
+                        content,
+                        provenance,
+                        confidence,
+                        tags,
+                    )
+                )
+        else:
+            negative_tags = tuple(
+                dict.fromkeys((*tags, "negative-evidence", diagnosis.root_kind, diagnosis.root_stage))
+            )
+            reasoning = _compact(
+                f"RCA for {bench} task {ep.task}: root={diagnosis.root_kind} at {diagnosis.root_stage} "
+                f"(reward={ep.reward:g}). {diagnosis.explanation} Observed failures: {failures}",
+                700,
+            )
+            recovery = _compact(
+                f"RCA recovery policy for {bench} task {ep.task}: {diagnosis.recovery} "
+                f"Prior trace: {trace}",
+                700,
+            )
+            safety = _compact(
+                f"RCA transition guard for {bench} task {ep.task}: {diagnosis.safety}",
+                700,
+            )
+            for kind, content in (("R", reasoning), ("F", recovery), ("S", safety)):
+                atoms.append(
+                    KnowledgeAtom(
+                        _atom_id(ep.task, kind, outcome, content, benchmark=bench),
+                        kind,
+                        content,
+                        provenance,
+                        diagnosis.confidence,
+                        negative_tags,
+                    )
+                )
+        return tuple(atoms)
+
     tag_text = " ".join((ep.task, ep.final_analysis, ep.implementation_blueprint, " ".join(files)))
     tags = knowledge_tags(tag_text)[:32]
     provenance = f"DeepSWE verifier:{ep.task}"
@@ -517,16 +634,21 @@ def evolve_from_episodes(store_path: Path, episodes: Iterable[VerifiedEpisode],
     episode_atoms = tuple((ep, distill_episode(ep)) for ep in episodes)
     for ep, atoms in episode_atoms:
         diagnosis = diagnose_episode(ep)
-        capability = capability_family(
-            " ".join((ep.task, ep.final_analysis, " ".join(_changed_files(ep.patch))))
+        bench = normalize_benchmark_name(ep.benchmark) or "deepswe"
+        cap_text = " ".join(
+            (ep.task, ep.final_analysis, ep.execution_trace, " ".join(_changed_files(ep.patch)))
         )
+        if bench == "deepswe":
+            capability = capability_family(cap_text)
+        else:
+            capability = _profile_capability_family(cap_text, get_domain_profile(bench))
         for atom in atoms:
             graph.register_task_atom(
                 atom,
                 task=ep.task,
                 capability=capability,
                 root_kind=diagnosis.root_kind,
-                positive=ep.reward == 1,
+                positive=ep.reward >= 1,
                 source=ep.source,
             )
 

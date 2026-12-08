@@ -38,15 +38,52 @@ _DYNAMIC_SA_POLICIES = {
 _GENERIC_DIAGNOSTIC_SIGNAL = re.compile(
     r"(?:Traceback \(most recent call last\):|AssertionError\b|APIError\b|ValidationError\b|"
     r"PermissionError\b|status_code\s*[:=]\s*[45]\d\d|\bHTTP\s+[45]\d\d\b|"
-    r"Permission denied|command not found|No such file or directory|"
-    r"no results found|0 results|conflicting evidence|ambiguous entity|needs disambiguation|"
+    r"\"error\"\s*:|Permission denied|command not found|No such file or directory|"
+    r"\"results\"\s*:\s*\[\s*\]|no results found|0 results|conflicting evidence|ambiguous entity|needs disambiguation|"
     r"Nothing happens|Invalid action|is closed|is locked|FAILED\b|FAIL:|panic:)",
     re.I,
 )
 
 
+def _normalize_bench(name: str | None) -> str:
+    value = str(name or "").strip().lower()
+    if value.startswith("terminal_bench") or value.startswith("terminal-bench"):
+        return "terminal_bench"
+    if value.startswith("swe_bench_pro") or value.startswith("swe-bench-pro"):
+        return "swe_bench_pro"
+    if value.startswith("swe_bench") or value.startswith("swe-bench"):
+        return "swe_bench"
+    if value.startswith("appworld"):
+        return "appworld"
+    if value.startswith("bfcl"):
+        return "bfcl"
+    if value.startswith("hotpotqa"):
+        return "hotpotqa"
+    if value.startswith("deepswe"):
+        return "deepswe"
+    return value
+
+
+def _resolve_project_dir(config) -> Path:
+    explicit = config.get("project_dir") or os.environ.get("METACORSI_PROJECT_DIR")
+    candidates = []
+    if explicit:
+        base = Path(explicit).expanduser().resolve()
+        candidates.extend([base, base / "metacorsi"])
+    else:
+        here = Path(__file__).resolve()
+        for parent in here.parents:
+            candidates.extend([parent / "metacorsi", parent / "metacorsi/metacorsi"])
+    for candidate in candidates:
+        if (candidate / "metacorsi/knowledge/evolution.py").is_file():
+            return candidate.resolve()
+    if explicit:
+        raise ValueError("agent.project_dir does not contain MetaCoRSI evolution")
+    raise ValueError("Set agent.project_dir to the MetaCoRSI source")
+
+
 class MemoryRuntime:
-    def __init__(self, target, task, memory, grounding, evidence):
+    def __init__(self, target, task, memory, grounding, evidence, *, benchmark_name: str = ""):
         self.target = target
         self.ltm_policy = grounding.get(
             "ltm_policy", target.config.get("ltm_policy", "modular_reverse_v23")
@@ -54,7 +91,11 @@ class MemoryRuntime:
         self.memory_strategy = grounding.get(
             "memory_strategy", target.config.get("memory_strategy", "cls_dual_store")
         )
-        self.benchmark = target.config.get("benchmark") or getattr(task, "benchmark", "")
+        self.benchmark = _normalize_bench(
+            benchmark_name
+            or target.config.get("benchmark")
+            or getattr(task, "benchmark", "")
+        )
         self.allow_cross_benchmark = bool(
             target.config.get("allow_cross_benchmark", False)
         )
@@ -117,16 +158,43 @@ class MemoryRuntime:
         if self.system is None:
             self.system = messages[0]["content"]
         budget = self.target.config.get("max_turns", 30)
-        base = min(budget, 24)
-        ctx.max_turns = budget if self.focused_success else base
-        if ctx.turn <= 4:
-            stage = "DIAGNOSE. Locate the first causal decision point."
-        elif ctx.turn <= 12 and not self.focused_success:
-            stage = "MATERIALIZE. Implement and wire a minimal vertical slice."
-        elif ctx.turn <= 18:
-            stage = "VERIFY. Run a focused test and fix observed boundaries."
+        bench = self.benchmark or "deepswe"
+        if bench == "deepswe":
+            base = min(budget, 24)
+            ctx.max_turns = budget if self.focused_success else base
+            if ctx.turn <= 4:
+                stage = "DIAGNOSE. Locate the first causal decision point."
+            elif ctx.turn <= 12 and not self.focused_success:
+                stage = "MATERIALIZE. Implement and wire a minimal vertical slice."
+            elif ctx.turn <= 18:
+                stage = "VERIFY. Run a focused test and fix observed boundaries."
+            else:
+                stage = "CLOSE. Finish integration, run decisive tests and commit according to the task."
+        elif bench in {"swe_bench", "swe_bench_pro"}:
+            ctx.max_turns = budget
+            if ctx.turn <= 4:
+                stage = "DIAGNOSE. Reproduce the issue and locate the minimal root cause."
+            elif ctx.turn <= max(8, budget // 2):
+                stage = "PATCH. Apply a minimal fix and verify with focused repository tests."
+            else:
+                stage = "VERIFY. Run regression checks and ensure working tree changes are clean."
+        elif bench == "terminal_bench":
+            ctx.max_turns = budget
+            if ctx.turn <= 4:
+                stage = "INSPECT. Check environment state, inputs, and exact task requirements."
+            elif ctx.turn <= max(8, budget // 2):
+                stage = "EXECUTE. Build or modify the required artifacts step by step."
+            else:
+                stage = "VERIFY. Validate outputs, exit codes, and edge cases directly."
+        elif bench in {"appworld", "bfcl"}:
+            ctx.max_turns = budget
+            if ctx.turn <= 3:
+                stage = "DISCOVER. Inspect available APIs, schemas, and current state before mutating."
+            else:
+                stage = "EXECUTE_AND_VERIFY. Handle pagination, errors, and state checks carefully before finishing."
         else:
-            stage = "CLOSE. Finish integration, run decisive tests and commit according to the task."
+            ctx.max_turns = budget
+            stage = ""
 
         if self.is_dynamic_sa:
             # Mutable Working-Memory Slot: overwrite/clear in-place on every turn so
@@ -158,10 +226,16 @@ class MemoryRuntime:
                 )
             )
         self.injection_bytes = len(memory.encode("utf-8"))
+        sections = [self.system]
+        if memory.strip():
+            sections.append(memory)
+        if stage:
+            sections.append(
+                f"MetaCoRSI phase: {stage}\nTurn {ctx.turn} of {ctx.max_turns}."
+            )
         messages[0] = {
             "role": "system",
-            "content": f"{self.system}\n\n{memory}\n\nMetaCoRSI phase: {stage}\n"
-            f"Turn {ctx.turn} of {ctx.max_turns}.",
+            "content": "\n\n".join(sections),
         }
         return messages
 
@@ -327,25 +401,30 @@ class MetaCoRSIMiniAgent(MiniAgent):
     def __init__(self, config):
         if config.get("source_dir"):
             raise ValueError("MetaCoRSI MiniAgent uses bundled MiniAgent resources")
-        project = config.get("project_dir") or os.environ.get("METACORSI_PROJECT_DIR")
-        if not project:
-            raise ValueError("Set agent.project_dir to the MetaCoRSI source")
-        self.project = Path(project).expanduser().resolve()
-        if not (self.project / "metacorsi/knowledge/evolution.py").is_file():
-            raise ValueError("agent.project_dir does not contain MetaCoRSI evolution")
+        self.project = _resolve_project_dir(config)
         self.python = (
             Path(config.get("python") or sys.executable).expanduser().absolute()
         )
         budget = config.get("max_turns", 30)
-        if type(budget) is not int or not 1 <= budget <= 30:
+        if type(budget) is not int or not 1 <= budget <= 100:
             raise ValueError(
-                "MetaCoRSI MiniAgent max_turns must be an integer from 1 to 30"
+                "MetaCoRSI MiniAgent max_turns must be an integer from 1 to 100"
             )
         scope = config.get("evaluation_scope", "heldout")
         if scope not in {"heldout", "historical"}:
             raise ValueError("agent.evaluation_scope must be heldout or historical")
         harbor = {**config.get("harbor", {}), "hosted_miniagent": True}
+        llm = dict(config.get("llm") or {})
+        if not llm.get("api_key"):
+            fallback_key = (
+                os.environ.get("FLASHRSI_AGENT_API_KEY")
+                or os.environ.get("METACORSI_DSH_API_KEY")
+            )
+            if fallback_key:
+                llm["api_key"] = fallback_key
         cfg = {**config, "max_turns": budget, "harbor": harbor}
+        if llm:
+            cfg["llm"] = llm
         stock = MiniAgent({}).snapshot
         with stock._export(full=True) as directory, TemporaryDirectory() as temporary:
             path = Path(temporary)
@@ -391,7 +470,9 @@ class MetaCoRSIMiniAgent(MiniAgent):
         del self.config["source_dir"]
 
     async def _run(self, prompt, working_dir=None):
-        raise ValueError("Use MetaCoRSI MiniAgent with the hosted DeepSWE runner")
+        raise ValueError(
+            "Use MetaCoRSI MiniAgent through a hosted FlashRSI benchmark integration"
+        )
 
     async def check_native(self, *, snapshot=None, forbidden_tasks=()):
         with (snapshot or self.snapshot)._export(full=True) as directory:
@@ -399,21 +480,30 @@ class MetaCoRSIMiniAgent(MiniAgent):
                 "inspect", {"memory": str(directory / "memory")}
             )
         if self.config.get("evaluation_scope", "heldout") == "heldout":
-            overlap = set(inspected["tasks"]).intersection(
-                task.task_id.removeprefix("datacurve/") for task in forbidden_tasks
-            )
+            forbidden_ids = set()
+            for task in forbidden_tasks:
+                forbidden_ids.add(task.task_id)
+                forbidden_ids.add(task.task_id.removeprefix("datacurve/"))
+            overlap = set(inspected["tasks"]).intersection(forbidden_ids)
             if overlap:
                 raise ValueError(
                     f"Held-out tasks appear in memory: {', '.join(sorted(overlap))}"
                 )
         return inspected
 
-    async def memory_runtime(self, task, directory, shell):
+    async def memory_runtime(self, task, directory, shell=None, *, benchmark_name=""):
         memory = directory / "memory"
-        output = await shell(
-            {"command": "pwd && find . -maxdepth 2 -type f | head -80"}, None
+        resolved_bench = _normalize_bench(
+            benchmark_name
+            or self.config.get("benchmark")
+            or getattr(task, "benchmark", "")
         )
-        evidence = json.loads(output)["output"]
+        evidence = ""
+        if shell is not None and resolved_bench not in {"appworld", "bfcl", "hotpotqa"}:
+            output = await shell(
+                {"command": "pwd && find . -maxdepth 2 -type f | head -80"}, None
+            )
+            evidence = json.loads(output)["output"]
         ltm_policy = self.config.get("ltm_policy", "modular_reverse_v23")
         payload = {
             "memory": str(memory),
@@ -421,8 +511,10 @@ class MetaCoRSIMiniAgent(MiniAgent):
             "question": task.question,
             "ltm_policy": ltm_policy,
             "memory_strategy": self.config.get("memory_strategy", "cls_dual_store"),
-            "benchmark": self.config.get("benchmark") or getattr(task, "benchmark", ""),
-            "allow_cross_benchmark": bool(self.config.get("allow_cross_benchmark", False)),
+            "benchmark": resolved_bench,
+            "allow_cross_benchmark": bool(
+                self.config.get("allow_cross_benchmark", False)
+            ),
             "max_steps": self.config.get("max_turns", 30),
         }
         if ltm_policy in _DYNAMIC_SA_POLICIES:
@@ -443,4 +535,11 @@ class MetaCoRSIMiniAgent(MiniAgent):
                     "evidence": evidence,
                 },
             )
-        return MemoryRuntime(self, task, memory, grounding, evidence)
+        return MemoryRuntime(
+            self,
+            task,
+            memory,
+            grounding,
+            evidence,
+            benchmark_name=resolved_bench,
+        )

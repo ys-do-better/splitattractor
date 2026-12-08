@@ -331,3 +331,93 @@ eq i} 	ext{Sim}(a_i, a_j) E_j(t) - I_{	ext{gate}}(t)\Bigg)$$
    目前我们的设计是：**同任务的 Slow Backbone 锚点（Retention Anchor）不受 hΔK 抑制门控限制（Step 0 即驻留），只有跨任务的 `AbstractKnowledge` / `SOURCE EPISODE` 以及未验证的候选假设受 PFG–hΔK 去抑制门控调控**。这种“同任务锚点常驻 + 跨任务/增量假设门控锁存”的划分是否最优？同任务的 near-miss 失败增量（K29 Fast Store）是否也应该纳入分裂吸引子的重抑制擦除范围？
 5. **符号级 Grounding（Symbol-Level Latching）的粒度设计**：
    当去抑制门控打开、将 PFG 追踪到的瞬时状态写入 hΔK 时，除了绑定现有的 5 维宏坐标 `(task, repo, capability, failure_mode, causal_locus)` 外，**最应该从 PFG 瞬时观测中提取哪些具体代码结构特征（如 AST 节点类型、调用栈顶端函数签名、修改文件集合 signature）锁存进 `GroundingRecord` 的动作模板中？**
+
+---
+
+## 6. 第五部分：V26 实验规划与 FlashRSI 基线对比落地进展（2026-12-08 更新）
+
+### 6.1 ICML 投稿实验总设计：双 Harness 竖线分治 + 源域全量 + 冻结抗负迁移
+
+为在可控时间与算力成本下对齐 FlashRSI 官方 12 算法基准并完整验证 V26（`SA-WM`：Step-0 闭门 `g_0=0` + 诊断门控去抑制 + Mutable Slot 覆写擦除 + 4-tier 步级信用 + 默认域隔离），确定采用**双 Harness 竖线分治**协议：
+
+| 评测区 | Target Harness | 模型口径 | 基准与官方完整划分（`RUC-NLPIR/FlashRSI` revision `59762054`） | 对照基线策略 |
+| :--- | :--- | :--- | :--- | :--- |
+| **左区：仓库级长程工程主表** | `DeepSeek Harness (dsh)` | `deepseek-v4.1-flash-1017` | **DeepSWE v1.1**（全量 `113` 题，V23→V26 演进消融 + Pass@5） | Original DSH + 精选强基线（SkillOpt / RRSI）+ V23–V26 内部消融 |
+| **右区 A：FlashRSI 源域全量主表** | `Mini-Agent`（`metacorsi_miniagent`） | `deepseek-v4.1-flash-1017`（附 Original 1017 版本锚点校准） | **HotpotQA** `context`（`150/300/300`）、**Terminal-Bench 2.0**（`44/15/30`）、**AppWorld**（`90/57/168`） | 直接对齐 FlashRSI 官方公布的 12 个基线（OPRO / GEPA / EvoPrompt / ACE / SkillOpt / Evo-Harness / AHE / ADAS / DarwinX / Meta-Harness / ModularRSI / RRSI）得分与 **Evol. Tok. (B)**，仅需单线运行 V26（零 Worker 模型成本） |
+| **右区 B：V26 专属冻结迁移表（零额外演进成本）** | `Mini-Agent`（`metacorsi_miniagent`） | `deepseek-v4.1-flash-1017` | **Terminal-Bench 2.0 → SWE-bench Verified**（先 30 题对齐官方迁移口径，正式版跑完整 `test=200`）；**AppWorld → BFCL V4 Multi-Turn**（完整 `test=80`） | 直接对标 FlashRSI 官方表的 Near-domain 负迁移数据（ACE/GEPA/DarwinX 在 SWE-bench 最高掉 `-10.00 pp`；BFCL 掉 `-2.50 ~ -7.50 pp`），100% 确定性程序 Verifier，零搜索 API 与 LLM Judge 依赖 |
+
+**明确放弃的低 ROI 基准**：`DeepSearchQA` / `BrowseComp` / `WideSearch`（强依赖付费公网搜索 API 与独立 LLM Judge，速度慢且有裁判方差）、`SearchQA` / `NQ` / `TriviaQA`（单轮短答格式对齐，非动态工作记忆主场）、`SWE-bench Verified` 从头训练（200 train 编译构建成本过高）。
+
+**统计与抽样协议**：
+- **主表（Table 1）与迁移表（Table 2）**：坚持跑满官方完整 test split（`DeepSWE 113` + `HotpotQA 300` + `Terminal-Bench 2.0 30` + `AppWorld 168` + `SWE-bench Verified 200` + `BFCL 80`）。
+- **高成本消融与跨模型实验**：保留紧凑域全量（HotpotQA 300、Terminal-Bench 2.0 30），长程高成本域采用 `seed=42` 固定种子分层抽样（`AppWorld Stratified-50`、`DeepSWE Held-out-30`），在相同冻结 Task IDs 上做 **exact paired McNemar 检验 + 10,000 次 paired bootstrap 95% CI**，并核验分层子集与全量误差。
+- **防泄漏审计与版本校准**：所有演化快照由 `check_native(forbidden_tasks=...)` 强校验零测试泄漏；同时用 `Original MiniAgent` 在 `deepseek-v4.1-flash-1017` 上重跑一次 test 锚点，验证与 FlashRSI 早期 `DeepSeek-V4.1-Flash` 基线的一致性。
+
+---
+
+### 6.2 执行优先级与阶段路线
+
+1. **阶段 1（最快闭环验证，最小成本）**：
+   - 运行 `Original MiniAgent` 版本校准 + `MetaCoRSI V26 (MiniAgent)` 在 **Terminal-Bench 2.0（44/15/30）** 上完成 1-pass 演进与测试；
+   - 立即将冻结快照 `flashrsi evaluate` 到 **SWE-bench Verified**（先 `--set benchmark.limit=30` 快速对标官方迁移表，确认趋势后拉满完整 `test=200`）。
+2. **阶段 2（拉满跨领域核心收益）**：
+   - 运行 `MetaCoRSI V26 (MiniAgent)` 在 **AppWorld（90/57/168）** 上完成 1-pass 演进与测试；
+   - 立即将冻结快照 `flashrsi evaluate` 到 **BFCL V4 Multi-Turn（80 test）**。
+3. **阶段 3（补齐第三源域与论文合表）**：
+   - 运行 `MetaCoRSI V26 (MiniAgent)` 在 **HotpotQA `context`（150/300/300）** 上完成免 Docker 宿主演进与测试；
+   - 汇总全部实测得分与 `Evol. Tok. (B)` 回填至 ICML Overleaf 稿件 `runs/overleaf_icml_v26/sections/04_experiments.tex`。
+
+---
+
+### 6.3 本轮代码适配清单与验证状态
+
+#### 已完成代码改动（`MetaCoRSIMiniAgent` 多 Benchmark V26 适配）
+
+| 文件 | 改动摘要 |
+| :--- | :--- |
+| `flashrsi/flashrsi/integrations/_hosted_miniagent.py` | 抽离通用宿主执行器 `run_hosted_miniagent(...)`、新增 `DockerExecAdapter`（支持 conda 环境激活前缀）、对 `harbor` import 做非 Harbor 基准兜底保护 |
+| `flashrsi/flashrsi/agents/metacorsi/miniagent.py` | `project_dir` 自动探测同仓库 `metacorsi/`；`max_turns` 上限放宽至 100（适配 Terminal-Bench 2.0）；支持 `FLASHRSI_AGENT_API_KEY` 兜底；`MemoryRuntime` 升级为 benchmark-aware 阶段提示并兼容无 shell 文本任务与全基准泄漏校验 |
+| `flashrsi/flashrsi/algorithms/metacorsi/__init__.py` | 放开 `MetaCoRSIMiniAgent` 支持全量 FlashRSI 基准，自动同步 `benchmark` 与 V26 `split_attractor_v25_lenient` / `split_attractor_lenient` 默认策略 |
+| `flashrsi/flashrsi/algorithms/metacorsi/episode_adapter.py` | 补齐 `swe_bench`（`SWEBenchVerifier` + `SWEBenchPatch`）与 `bfcl`（`BFCLVerifier`）官方校验轨迹解析 |
+| `flashrsi/flashrsi/integrations/harbor.py` | 对 `MetaCoRSIMiniAgent` 自动启用 hosted bridge 并透传 `benchmark_name`（打通 Terminal-Bench 2.0） |
+| `flashrsi/flashrsi/integrations/appworld.py` | 接入 `MetaCoRSIMiniAgent` 复用轻量 stdlib client 容器 + `HostedShell` + 官方隔离 `grader` |
+| `flashrsi/flashrsi/integrations/supplied_context.py` & `hotpotqa.py` | `context` 模式宿主机免 Docker 直跑；`fullwiki` 模式注入进程内 `search` 工具并联动 SA-WM |
+| `flashrsi/flashrsi/integrations/swe_bench.py` & `bfcl.py` | 接入 `MetaCoRSIMiniAgent` 宿主 `HostedShell` 执行（保留官方 `git diff` + 洁净容器重评 / `bfcl` 官方 replay `grader`） |
+| `flashrsi/flashrsi/runner.py` | 为 `MetaCoRSIMiniAgent` 在所有基准上统一同步 `benchmark` 名并强制执行 `check_native()` 防泄漏校验 |
+| `flashrsi/examples/quickstarts/v26_miniagent_*.yaml` | 新增 6 份零密钥硬编码一键配置：`terminal_bench`、`appworld`、`hotpotqa`、`eval_swe_bench`、`eval_bfcl`、`calib_original` |
+| `flashrsi/scripts/run_v26_flashrsi_suite.py` | 新增统一调度与汇报 CLI：`export-initial-snapshot`（导出原始 MiniAgent 快照）、`calibrate`（1017 版本锚点校准）、`evolve`（三源域 1-pass V26 演进）、`transfer`（零额外演进冻结抗负迁移）、`summarize`（内置 FlashRSI 12 基线表 + 精确 `Evol. Tok. (B)` + SA-WM 门控遥测 + 配对 McNemar / 10,000 次 bootstrap 95% CI） |
+| `flashrsi/tests/test_v26_miniagent_multibench.py` & `test_v26_flashrsi_suite.py` | 新增 14 项多基准与一键调度/汇总单元测试 |
+
+#### 一键执行入口（完整闭环命令）
+
+```bash
+cd /Users/yanshi/软件学院/RSI/splitattractor
+export FLASHRSI_AGENT_API_KEY="你的密钥"
+PY="/Users/yanshi/软件学院/RSI/baseline/metacorsi/.venv/bin/python"
+
+# 1. Original MiniAgent 1017 版本锚点校准（自动导出初始空白快照，只跑 test，零演进成本）
+$PY flashrsi/scripts/run_v26_flashrsi_suite.py calibrate \
+  --benchmarks terminal_bench appworld hotpotqa swe_bench bfcl --swe-limit 30
+
+# 2. FlashRSI 右半边三源域 1-pass V26 (SA-WM) 演进 + 测试（零 Worker 模型成本）
+$PY flashrsi/scripts/run_v26_flashrsi_suite.py evolve \
+  --benchmarks terminal_bench appworld hotpotqa
+
+# 3. 零额外演进成本：冻结快照抗负迁移评估（默认 allow_cross_benchmark=false 域隔离）
+#    先 --swe-limit 30 对齐 FlashRSI 官方迁移表；去掉 --swe-limit 可跑满 SWE-bench Verified 200 题 test
+$PY flashrsi/scripts/run_v26_flashrsi_suite.py transfer \
+  --targets swe_bench bfcl --swe-limit 30
+
+# 4. 自动生成校准差异表 + Table 1 源域表 + Table 2 冻结迁移表 + SA-WM 门控遥测 + 配对 McNemar/Bootstrap 检验
+$PY flashrsi/scripts/run_v26_flashrsi_suite.py summarize \
+  --output runs/v26_flashrsi_suite/SUMMARY.md
+```
+
+#### 验证状态（严格区分已实测与未验证）
+
+- **已实测通过**：
+  - `flashrsi` 核心、多基准与一键调度测试套件（9 个测试文件，含 `test_v26_flashrsi_suite.py`、`test_v26_miniagent_multibench.py`、`test_v26_dsh_multibench.py` 等）：**57/57 全部通过**；
+  - `run_v26_flashrsi_suite.py` `calibrate` / `evolve` / `transfer` CLI dry-run 编排验证：**全部通过（RC=0）**；
+  - `metacorsi` 核心测试套件（`metacorsi/tests`）：**100/100 全部通过**。
+- **未验证（待在线执行）**：
+  - `deepseek-v4.1-flash-1017` 在 Terminal-Bench 2.0、AppWorld、HotpotQA 及 SWE-bench Verified / BFCL 冻结迁移上的真实在线 LLM + Docker rollout。

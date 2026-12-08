@@ -1,0 +1,32 @@
+# Frozen near-domain transfer evaluation: AppWorld -> BFCL V4 Multi-Turn Base (80 test).
+# Usage:
+#   flashrsi evaluate --config examples/quickstarts/v26_miniagent_eval_bfcl.yaml \
+#     --snapshot <appworld-run>/snapshots/<snapshot-id>.json
+run:
+  output_dir: ../../runs/v26-miniagent-transfer-bfcl
+  seed: 42
+benchmark:
+  name: bfcl
+  dataset:
+    source: RUC-NLPIR/FlashRSI
+    revision: 5976205472dde244a54652715aec9b3bcc721fc7
+    config: bfcl
+  split: auto
+  seed: 42
+  setup_timeout: 600
+  evaluation_timeout: 120
+agent:
+  name: metacorsi_miniagent
+  benchmark: bfcl
+  evaluation_scope: heldout
+  allow_cross_benchmark: false
+  ltm_policy: split_attractor_v25_lenient
+  memory_strategy: split_attractor_lenient
+  max_turns: 30
+  timeout: 600
+  llm:
+    model_name: deepseek-v4.1-flash-1017
+    base_url: https://api.deepseek.com
+    max_tokens: 8192
+    reasoning_effort: high
+    llm_max_retries: 2

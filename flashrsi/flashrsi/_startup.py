@@ -57,7 +57,11 @@ def _supplied_context(benchmark):
     )
 
 
-def _requires_docker(benchmark):
+def _requires_docker(benchmark, agent_name: str | None = None):
+    if agent_name in {"deepseek_harness", "dsh"} and (
+        _supplied_context(benchmark) or benchmark.name == "hotpotqa"
+    ):
+        return False
     return benchmark.name in _CONTAINERS or _supplied_context(benchmark)
 
 
@@ -108,7 +112,13 @@ async def _preflight(config):
                 ) from None
         if benchmark.get("task_timeout") is not None and os.name != "posix":
             raise ValueError("tau hard task_timeout requires a POSIX host")
-    if _requires_docker(benchmark):
+    agent_cfg = config.get("agent") if hasattr(config, "get") else getattr(config, "agent", None)
+    agent_name = (
+        agent_cfg.get("name")
+        if isinstance(agent_cfg, Mapping)
+        else getattr(agent_cfg, "name", None)
+    )
+    if _requires_docker(benchmark, agent_name=agent_name):
         await _check_docker(name, benchmark)
 
     for label, section in (

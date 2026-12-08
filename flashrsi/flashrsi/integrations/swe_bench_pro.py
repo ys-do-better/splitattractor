@@ -61,15 +61,29 @@ def _native_tooling():
 
 
 def _runtime(agent):
+    from flashrsi.agents.deepseek_harness import (
+        DeepSeekHarness,
+        _resolve_dsh_api_key,
+        _resolve_dsh_base_url,
+    )
+
     config = copy.deepcopy(agent.config)
     llm = config["llm"]
+    is_dsh = isinstance(agent, DeepSeekHarness)
+    if is_dsh and not _resolve_dsh_api_key(llm):
+        raise ValueError(
+            "Set agent.llm.api_key or METACORSI_DSH_API_KEY for DeepSeek Harness"
+        )
     hosts = []
     for field in ("base_url", "side_base_url"):
         value = llm.get(field)
         if field == "base_url" and not value:
-            raise ValueError(
-                "SWE-bench Pro requires agent.llm.base_url for its model-only allowlist"
-            )
+            if is_dsh:
+                value = _resolve_dsh_base_url(llm)
+            else:
+                raise ValueError(
+                    "SWE-bench Pro requires agent.llm.base_url for its model-only allowlist"
+                )
         if value:
             url = urlsplit(value)
             if (
@@ -156,7 +170,47 @@ class _CaptureAgent(_SnapshotAgent):
             )
 
 
+from flashrsi.integrations._hosted_dsh import HostedDSHBridge
+
+
+class _HostedDSHCaptureAgent(HostedDSHBridge):
+    """Host-side DeepSeek Harness + V26 SA-WM solver with official SWE-bench Pro patch capture."""
+
+    benchmark_name = "swe_bench_pro"
+    auto_commit_override = False
+
+    def __init__(self, *args, capture_command: str, budget: float = 3000, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.capture_command = capture_command
+        self.budget = budget
+        self.working_dir = "/app"
+
+    async def setup(self, environment):
+        await super().setup(environment)
+        result = await environment.exec(
+            "git -C /app rev-parse --show-toplevel 2>/dev/null || git -C /testbed rev-parse --show-toplevel",
+            timeout_sec=30,
+        )
+        if result.return_code or result.stdout.strip() not in ("/app", "/testbed"):
+            raise ValueError("SWE-bench Pro image must contain /app or /testbed")
+        self.working_dir = result.stdout.strip()
+
+    async def run(self, instruction, environment, context):
+        try:
+            await super().run(instruction, environment, context)
+        finally:
+            result = await environment.exec(self.capture_command, timeout_sec=60)
+            if result.return_code:
+                raise RuntimeError("SWE-bench Pro patch capture failed")
+            await environment.download_file(
+                "/logs/agent/model.patch", self.logs_dir / "model.patch"
+            )
+
+
 async def _run(agent, task, verifier_env):
+    from flashrsi.agents.deepseek_harness import DeepSeekHarness
+    from flashrsi.integrations._hosted_miniagent import _TRIAL, HostedTrial
+
     native = HarborTask(Path(task.env))
     if (
         native.instruction != task.question
@@ -167,6 +221,7 @@ async def _run(agent, task, verifier_env):
     options = agent.config.get("harbor", {})
     setup_timeout = _positive(options.get("setup_timeout", 600), "harbor.setup_timeout")
     grace = _positive(options.get("cleanup_grace", 30), "harbor.cleanup_grace")
+    hosted_dsh = isinstance(agent, DeepSeekHarness)
     secrets = sorted(
         set(_secrets(agent.config) + _secrets(os.environ) + _secrets(verifier_env)),
         key=len,
@@ -193,7 +248,13 @@ async def _run(agent, task, verifier_env):
         root = Path(temporary)
         payload = root / "payload"
         payload.mkdir(mode=0o700)
-        _stage(payload, agent, config, task.question)
+        hosted_trial = None
+        if hosted_dsh:
+            hosted_trial = HostedTrial(
+                agent, task, task.question, benchmark_name="swe_bench_pro"
+            )
+        else:
+            _stage(payload, agent, config, task.question)
         solve = replay = None
         try:
             replay_path, capture = _native_tooling()
@@ -216,17 +277,28 @@ async def _run(agent, task, verifier_env):
                     task=TaskConfig(path=Path(task.env)),
                     trials_dir=root / "solve",
                     agent=AgentConfig(
-                        import_path=__name__ + ":_CaptureAgent",
+                        import_path=(
+                            __name__ + ":_HostedDSHCaptureAgent"
+                            if hosted_dsh
+                            else __name__ + ":_CaptureAgent"
+                        ),
                         model_name=config["llm"]["model_name"],
                         override_timeout_sec=config["timeout"] + grace,
                         override_setup_timeout_sec=setup_timeout,
-                        extra_allowed_hosts=hosts,
-                        kwargs={
-                            "payload_dir": str(payload),
-                            "capture_command": capture,
-                            "budget": config["timeout"],
-                            "uv_installer_url": installers[installer],
-                        },
+                        extra_allowed_hosts=[] if hosted_dsh else hosts,
+                        kwargs=(
+                            {
+                                "capture_command": capture,
+                                "budget": config["timeout"],
+                            }
+                            if hosted_dsh
+                            else {
+                                "payload_dir": str(payload),
+                                "capture_command": capture,
+                                "budget": config["timeout"],
+                                "uv_installer_url": installers[installer],
+                            }
+                        ),
                     ),
                     environment=EnvironmentConfig(
                         **environment, env=dict(options.get("environment_env", {}))
@@ -234,9 +306,15 @@ async def _run(agent, task, verifier_env):
                     verifier=VerifierConfig(disable=True),
                 )
             )
-            solve_result = await solve.run()
+            token = _TRIAL.set(hosted_trial)
+            try:
+                solve_result = await solve.run()
+            finally:
+                _TRIAL.reset(token)
             output = solve.paths.agent_dir / "flashrsi.json"
-            if output.exists() or output.is_symlink():
+            if hosted_trial is not None and hosted_trial.trajectory is not None:
+                trajectory = hosted_trial.trajectory
+            elif not hosted_dsh and (output.exists() or output.is_symlink()):
                 _check_download(output)
                 values = json.loads(output.read_text(encoding="utf-8"))
                 values.pop("task", None)

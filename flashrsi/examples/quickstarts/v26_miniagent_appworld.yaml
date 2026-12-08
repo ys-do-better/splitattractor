@@ -1,0 +1,37 @@
+# MetaCoRSI V26 (SA-WM) + MiniAgent + deepseek-v4.1-flash-1017 on AppWorld.
+# Follows the published FlashRSI HF split (90 train / 57 dev / 168 test).
+# Export FLASHRSI_AGENT_API_KEY (or pass --set agent.llm.api_key=...) before running.
+run:
+  output_dir: ../../runs/v26-miniagent-appworld
+  seed: 42
+benchmark:
+  name: appworld
+  dataset:
+    source: RUC-NLPIR/FlashRSI
+    revision: 5976205472dde244a54652715aec9b3bcc721fc7
+    config: appworld
+  split: auto
+  seed: 42
+  execution_timeout: 100
+  setup_timeout: 600
+  evaluation_timeout: 120
+agent:
+  name: metacorsi_miniagent
+  benchmark: appworld
+  evaluation_scope: heldout
+  ltm_policy: split_attractor_v25_lenient
+  memory_strategy: split_attractor_lenient
+  max_turns: 30
+  timeout: 600
+  llm:
+    model_name: deepseek-v4.1-flash-1017
+    base_url: https://api.deepseek.com
+    max_tokens: 8192
+    reasoning_effort: high
+    llm_max_retries: 2
+algorithm:
+  name: metacorsi
+  max_steps: 1
+  evolution_policy: grounding_feedback
+  worker:
+    type: none

@@ -11,5 +11,5 @@ auto_commit: true
 memory:
   enabled: false
   control_mode: rca_only
-  ltm_policy: modular_reverse_v23
-  memory_strategy: cls_dual_store
+  ltm_policy: split_attractor_v25_lenient
+  memory_strategy: split_attractor_lenient

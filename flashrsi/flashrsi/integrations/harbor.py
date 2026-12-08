@@ -48,13 +48,16 @@ from flashrsi.integrations._container_payload import _stage as _stage_payload
 _ROOT = "/opt/flashrsi-lite"
 
 
-def bind(agent):
+def bind(agent, *, benchmark_name: str | None = None):
     """Connect an Agent to Harbor; CLI runs do this in the runner.
 
     The adapter must be importable in the container. Built-ins travel with the
     current FlashRSI source; external adapters must include their distribution
     in _container_dependencies. No task or model is executed here.
     """
+    from flashrsi.agents.deepseek_harness import DeepSeekHarness, _resolve_dsh_api_key
+    from flashrsi.agents.metacorsi.miniagent import MetaCoRSIMiniAgent
+
     agent._check_container()
     from flashrsi.integrations._terminal_integrity import validate
 
@@ -63,11 +66,38 @@ def bind(agent):
     cls = type(agent)
     if _agent_class(f"{cls.__module__}:{cls.__qualname__}") is not cls:
         raise ValueError("Container execution requires an importable Agent class")
+    if isinstance(agent, DeepSeekHarness):
+        if not _resolve_dsh_api_key(agent.config.get("llm")):
+            raise ValueError(
+                "Set agent.llm.api_key or METACORSI_DSH_API_KEY for DeepSeek Harness"
+            )
+
+        async def run_hosted(target, task):
+            return await _run(
+                target, task, hosted=True, benchmark_name=benchmark_name
+            )
+
+        agent._env_runner = run_hosted
+        return
+    if isinstance(agent, MetaCoRSIMiniAgent):
+        async def run_hosted_mini(target, task):
+            return await _run(
+                target, task, hosted=True, benchmark_name=benchmark_name
+            )
+
+        agent._env_runner = run_hosted_mini
+        return
     agent._env_runner = _run
 
 
 async def _run(
-    agent, task, *, verifier_env=None, agent_allowed_hosts=None, hosted=False
+    agent,
+    task,
+    *,
+    verifier_env=None,
+    agent_allowed_hosts=None,
+    hosted=False,
+    benchmark_name=None,
 ):
     """The caller's rollout has already pinned its Snapshot and configuration."""
     if shutil.which("docker") is None:
@@ -129,14 +159,23 @@ async def _run(
     }
 
     from flashrsi.agents.deepseek_harness import DeepSeekHarness
+    from flashrsi.agents.metacorsi.miniagent import MetaCoRSIMiniAgent
     from flashrsi.integrations._hosted_miniagent import _TRIAL, HostedTrial
 
+    hosted = hosted or isinstance(agent, (DeepSeekHarness, MetaCoRSIMiniAgent))
     hosted_dsh = hosted and isinstance(agent, DeepSeekHarness)
     hosted_import = (
         "flashrsi.integrations._hosted_dsh:HostedDSHBridge"
         if hosted_dsh
         else "flashrsi.integrations._hosted_miniagent:HostedMiniAgentBridge"
     )
+    resolved_benchmark = benchmark_name or config.get("benchmark") or ""
+    if not resolved_benchmark:
+        source_meta = task.metadata.get("source") if isinstance(task.metadata, dict) else None
+        if isinstance(source_meta, dict) and source_meta.get("config"):
+            resolved_benchmark = str(source_meta["config"])
+        elif task.task_id.startswith("datacurve/"):
+            resolved_benchmark = "deepswe"
 
     with TemporaryDirectory(prefix="flashrsi-harbor-") as temporary:
         root = Path(temporary)
@@ -145,7 +184,10 @@ async def _run(
         hosted_trial = None
         if hosted:
             hosted_trial = HostedTrial(
-                agent, task, task.question + "\n\n" + _INTEGRITY_RULES
+                agent,
+                task,
+                task.question + "\n\n" + _INTEGRITY_RULES,
+                benchmark_name=resolved_benchmark,
             )
         else:
             _stage(payload, agent, config, task.question)

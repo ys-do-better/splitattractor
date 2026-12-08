@@ -283,16 +283,32 @@ def evolve(data):
         episodes = []
         for row in data["episodes"]:
             row = dict(row)
-            digest = row.pop("patch_sha256")
-            if digest and hashlib.sha256(row["patch"].encode()).hexdigest() != digest:
+            digest = row.pop("patch_sha256", None)
+            patch_text = str(row.get("patch") or "")
+            if digest and hashlib.sha256(patch_text.encode()).hexdigest() != digest:
                 raise ValueError(
                     "Archived patch checksum changed during episode conversion"
                 )
+            row["patch"] = patch_text
+            raw_failed = row.pop("failed_tests", None)
+            if raw_failed is not None:
+                failed_tests = tuple(str(item) for item in raw_failed if item)
+            elif row.get("source") and Path(row["source"]).is_dir():
+                failed_tests = _failed_tests(Path(row["source"]))
+            else:
+                failed_tests = ()
+            blueprint = row.pop("implementation_blueprint", None)
+            if blueprint is None:
+                blueprint = _patch_blueprint(patch_text) if patch_text else ""
+            if "groundings" in row:
+                row["groundings"] = tuple(row["groundings"])
+            if "grounding_history" in row:
+                row["grounding_history"] = tuple(row["grounding_history"])
             episodes.append(
                 VerifiedEpisode(
                     **row,
-                    failed_tests=_failed_tests(Path(row["source"])),
-                    implementation_blueprint=_patch_blueprint(row["patch"]),
+                    failed_tests=failed_tests,
+                    implementation_blueprint=blueprint,
                 )
             )
         receipt = evolve_from_episodes(

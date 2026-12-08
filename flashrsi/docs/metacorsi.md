@@ -111,3 +111,33 @@ For paired B3 tests, pass `--use-config-test-split` for the frozen arms and
 keep the same data path and split seed. An audited warm seed can be used for
 B2 and B3 with `--heldout-warm-seed`. Historical K29 cannot bypass that guard
 for test tasks already found in its memory.
+
+## Multi-benchmark V26 (`SA-WM`) on `MetaCoRSIMiniAgent`
+
+`agent.name: metacorsi_miniagent` now runs host-side `MiniAgent` with dynamic
+V26 Split-Attractor Working Memory (`split_attractor_v25_lenient` /
+`split_attractor_lenient`) across `deepswe`, `terminal_bench`, `appworld`,
+`hotpotqa` (`context` and `fullwiki`), `swe_bench` (Verified), and `bfcl`.
+
+Ready-to-run FlashRSI-aligned YAML configurations (using pinned HF revision
+`5976205472dde244a54652715aec9b3bcc721fc7` and `deepseek-v4.1-flash-1017`):
+
+- Source evolution:
+  - `examples/quickstarts/v26_miniagent_terminal_bench.yaml` (44 / 15 / 30)
+  - `examples/quickstarts/v26_miniagent_appworld.yaml` (90 / 57 / 168)
+  - `examples/quickstarts/v26_miniagent_hotpotqa.yaml` (150 / 300 / 300, host-side without Docker)
+- Frozen transfer evaluation (`flashrsi evaluate --snapshot ...`):
+  - `examples/quickstarts/v26_miniagent_eval_swe_bench.yaml` (`Terminal-Bench 2.0 -> SWE-bench Verified`)
+  - `examples/quickstarts/v26_miniagent_eval_bfcl.yaml` (`AppWorld -> BFCL Multi-Turn`, 80 test)
+- Backbone anchor calibration:
+  - `examples/quickstarts/v26_miniagent_calib_original.yaml` (`Original MiniAgent` on `1017`)
+
+Use `scripts/run_v26_flashrsi_suite.py` to orchestrate the full calibration,
+1-pass evolution, zero-evolution frozen transfer, and paired summary pipeline:
+
+```bash
+python scripts/run_v26_flashrsi_suite.py calibrate --benchmarks terminal_bench appworld hotpotqa swe_bench bfcl --swe-limit 30 --dry-run
+python scripts/run_v26_flashrsi_suite.py evolve --benchmarks terminal_bench appworld hotpotqa --dry-run
+python scripts/run_v26_flashrsi_suite.py transfer --targets swe_bench bfcl --swe-limit 30 --dry-run
+python scripts/run_v26_flashrsi_suite.py summarize --output ../runs/v26_flashrsi_suite/SUMMARY.md
+```

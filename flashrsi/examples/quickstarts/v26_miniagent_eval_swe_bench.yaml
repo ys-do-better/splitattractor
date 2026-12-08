@@ -1,0 +1,32 @@
+# Frozen near-domain transfer evaluation: Terminal-Bench 2.0 -> SWE-bench Verified.
+# Usage:
+#   flashrsi evaluate --config examples/quickstarts/v26_miniagent_eval_swe_bench.yaml \
+#     --snapshot <terminal-bench-run>/snapshots/<snapshot-id>.json
+# Add `--set benchmark.limit=30` for quick 30-task alignment smoke; omit for full 200-task test.
+run:
+  output_dir: ../../runs/v26-miniagent-transfer-swebench
+  seed: 42
+benchmark:
+  name: swe_bench
+  dataset:
+    source: RUC-NLPIR/FlashRSI
+    revision: 5976205472dde244a54652715aec9b3bcc721fc7
+    config: swe_bench
+  split: auto
+  seed: 42
+  evaluation_timeout: 900
+agent:
+  name: metacorsi_miniagent
+  benchmark: swe_bench
+  evaluation_scope: heldout
+  allow_cross_benchmark: false
+  ltm_policy: split_attractor_v25_lenient
+  memory_strategy: split_attractor_lenient
+  max_turns: 50
+  timeout: 1800
+  llm:
+    model_name: deepseek-v4.1-flash-1017
+    base_url: https://api.deepseek.com
+    max_tokens: 16384
+    reasoning_effort: high
+    llm_max_retries: 2

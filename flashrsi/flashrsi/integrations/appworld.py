@@ -27,11 +27,15 @@ from flashrsi.integrations._docker_harness import _cleanup, _run, _setup
 _HERE = Path(__file__).parent
 _IMAGE = "flashrsi-appworld:0.1.3.post1"
 _CLIENT = f"{_ROOT}/venv/bin/python {_ROOT}/appworld_client.py"
-_TOOLS = f"""AppWorld tools are available through your native shell tool:
-- List apps: {_CLIENT} metadata
-- Read API docs: {_CLIENT} docs [app_name] [api_name]
+_HOSTED_CLIENT = f"python3 {_ROOT}/appworld_client.py"
+
+
+def _tools_prompt(client_cmd: str) -> str:
+    return f"""AppWorld tools are available through your native shell tool:
+- List apps: {client_cmd} metadata
+- Read API docs: {client_cmd} docs [app_name] [api_name]
 - Execute Python in the persistent AppWorld session:
-  {_CLIENT} execute <<'PY'
+  {client_cmd} execute <<'PY'
   print(apis.api_docs.show_app_descriptions())
   PY
 The session provides `apis`; API names and arguments are in the docs tool.
@@ -40,12 +44,24 @@ by the host after your session ends; no grading or environment reset tool is exp
 """
 
 
+_TOOLS = _tools_prompt(_CLIENT)
+_HOSTED_TOOLS = _tools_prompt(_HOSTED_CLIENT)
+
+
 def bind(agent, config):
     """Connect container-capable harnesses without changing their native prompts."""
+    from flashrsi.agents.deepseek_harness import DeepSeekHarness, _resolve_dsh_api_key
+
     agent._check_container()
     cls = type(agent)
     if _agent_class(f"{cls.__module__}:{cls.__qualname__}") is not cls:
         raise ValueError("AppWorld execution requires an importable Agent class")
+    if isinstance(agent, DeepSeekHarness) and not _resolve_dsh_api_key(
+        agent.config.get("llm")
+    ):
+        raise ValueError(
+            "Set agent.llm.api_key or METACORSI_DSH_API_KEY for DeepSeek Harness"
+        )
     if shutil.which("docker") is None:
         raise ValueError("AppWorld execution requires Docker CLI and a Linux daemon")
     options = copy.deepcopy(dict(config))
@@ -150,9 +166,60 @@ def _save_state(raw, destination, apps):
         raise ValueError("AppWorld output has no database state")
 
 
+async def _setup_hosted_dsh_container(
+    name: str, network: str, config: dict, timeout: float
+) -> None:
+    """Create a lightweight container with only the stdlib AppWorld CLI bridge."""
+    await _docker(
+        "create",
+        "--pull=missing",
+        "--name",
+        name,
+        "--init",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--pids-limit=512",
+        "--memory=1g",
+        "--network",
+        network,
+        "--workdir",
+        "/task",
+        "--entrypoint",
+        "/bin/sh",
+        "--",
+        config.get("container_image", "python:3.12-slim"),
+        "-c",
+        "while :; do sleep 3600; done",
+        timeout=timeout,
+    )
+    await _docker("start", name, timeout=timeout)
+    await _docker("exec", name, "mkdir", "-p", _ROOT, "/task", timeout=timeout)
+    await _docker(
+        "cp",
+        str(_HERE / "_appworld_client.py"),
+        f"{name}:{_ROOT}/appworld_client.py",
+        timeout=timeout,
+    )
+
+
 async def _solve(agent, task, options):
+    from flashrsi.agents.deepseek_harness import DeepSeekHarness
+    from flashrsi.agents.metacorsi.miniagent import MetaCoRSIMiniAgent
+    from flashrsi.integrations._hosted_dsh import (
+        DockerExecEnvironment,
+        run_hosted_dsh_loop,
+    )
+    from flashrsi.integrations._hosted_miniagent import (
+        DockerExecAdapter,
+        HostedShell,
+        run_hosted_miniagent,
+    )
+
     config = copy.deepcopy(agent.config)
     snapshot = agent.snapshot
+    hosted_dsh = isinstance(agent, DeepSeekHarness)
+    hosted_miniagent = isinstance(agent, MetaCoRSIMiniAgent)
+    hosted_client = hosted_dsh or hosted_miniagent
     timeout = config.get("timeout", 300)
     if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("agent.timeout must be a positive finite number")
@@ -182,17 +249,18 @@ async def _solve(agent, task, options):
                 public, trusted, apps = _data_payload(task, root)
                 payload = root / "agent"
                 payload.mkdir(mode=0o700)
-                _stage(payload, agent, config, task.question + "\n\n" + _TOOLS)
-                request_path = payload / "request.json"
-                request = json.loads(request_path.read_text(encoding="utf-8"))
-                request["appworld_bridge"] = {
-                    "url": "http://appworld:8000",
-                    "timeout": options["execution_timeout"] + 5,
-                }
-                request_path.write_text(json.dumps(request), encoding="utf-8")
-                shutil.copyfile(
-                    _HERE / "_appworld_client.py", payload / "appworld_client.py"
-                )
+                if not hosted_client:
+                    _stage(payload, agent, config, task.question + "\n\n" + _TOOLS)
+                    request_path = payload / "request.json"
+                    request = json.loads(request_path.read_text(encoding="utf-8"))
+                    request["appworld_bridge"] = {
+                        "url": "http://appworld:8000",
+                        "timeout": options["execution_timeout"] + 5,
+                    }
+                    request_path.write_text(json.dumps(request), encoding="utf-8")
+                    shutil.copyfile(
+                        _HERE / "_appworld_client.py", payload / "appworld_client.py"
+                    )
                 await _docker(
                     "network", "create", "--internal", network, timeout=setup_timeout
                 )
@@ -257,10 +325,42 @@ async def _solve(agent, task, options):
                     str(setup_timeout),
                     timeout=setup_timeout,
                 )
-                await _setup(_docker, harness, network, payload, config, setup_timeout)
+                if hosted_client:
+                    await _setup_hosted_dsh_container(
+                        harness, network, config, setup_timeout
+                    )
+                else:
+                    await _setup(
+                        _docker, harness, network, payload, config, setup_timeout
+                    )
             phase = "execution"
             async with asyncio.timeout(timeout + grace):
-                trajectory = await _run(_docker, harness, timeout, grace)
+                if hosted_dsh:
+                    exec_env = DockerExecEnvironment(_docker, harness, workdir="/task")
+                    trajectory, _ = await run_hosted_dsh_loop(
+                        target=agent,
+                        task=task,
+                        prompt=task.question + "\n\n" + _HOSTED_TOOLS,
+                        exec_fn=exec_env.exec,
+                        logs_dir=root / "dsh_logs",
+                        benchmark_name="appworld",
+                        working_dir="/task",
+                        auto_commit_override=False,
+                        command_timeout_sec=options["execution_timeout"] + 30,
+                    )
+                elif hosted_miniagent:
+                    exec_env = DockerExecAdapter(_docker, harness, workdir="/task")
+                    shell = HostedShell(exec_env, "/task")
+                    trajectory = await run_hosted_miniagent(
+                        agent,
+                        task,
+                        task.question + "\n\n" + _HOSTED_TOOLS,
+                        shell=shell,
+                        benchmark_name="appworld",
+                        force_answer=False,
+                    )
+                else:
+                    trajectory = await _run(_docker, harness, timeout, grace)
                 # Only the host may supply this event, regardless of what a
                 # native harness chose to serialize in its own messages.
                 trajectory = replace(

@@ -1,0 +1,35 @@
+# MetaCoRSI V26 (SA-WM) + MiniAgent + deepseek-v4.1-flash-1017 on HotpotQA (context).
+# Follows the published FlashRSI HF split (150 train / 300 dev / 300 test).
+# Runs host-side without Docker overhead; export FLASHRSI_AGENT_API_KEY before running.
+run:
+  output_dir: ../../runs/v26-miniagent-hotpotqa
+  seed: 42
+benchmark:
+  name: hotpotqa
+  mode: context
+  dataset:
+    source: RUC-NLPIR/FlashRSI
+    revision: 5976205472dde244a54652715aec9b3bcc721fc7
+    config: hotpotqa
+  split: auto
+  seed: 42
+agent:
+  name: metacorsi_miniagent
+  benchmark: hotpotqa
+  evaluation_scope: heldout
+  ltm_policy: split_attractor_v25_lenient
+  memory_strategy: split_attractor_lenient
+  max_turns: 10
+  timeout: 300
+  llm:
+    model_name: deepseek-v4.1-flash-1017
+    base_url: https://api.deepseek.com
+    max_tokens: 8192
+    reasoning_effort: high
+    llm_max_retries: 2
+algorithm:
+  name: metacorsi
+  max_steps: 1
+  evolution_policy: grounding_feedback
+  worker:
+    type: none

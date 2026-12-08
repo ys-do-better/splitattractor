@@ -32,8 +32,8 @@ _DEFAULT_CONFIG = {
     "memory": {
         "enabled": False,
         "control_mode": "rca_only",
-        "ltm_policy": "modular_reverse_v23",
-        "memory_strategy": "cls_dual_store",
+        "ltm_policy": "split_attractor_v25_lenient",
+        "memory_strategy": "split_attractor_lenient",
     },
 }
 
@@ -102,6 +102,50 @@ def _resolve_project(config, *, required: bool = False) -> Path | None:
     return None
 
 
+def _resolve_dsh_api_key(llm: dict | None) -> str | None:
+    llm = llm or {}
+    return (
+        llm.get("api_key")
+        or os.environ.get("METACORSI_DSH_API_KEY")
+        or os.environ.get("FLASHRSI_DSH_API_KEY")
+        or os.environ.get("FLASHRSI_AGENT_API_KEY")
+    )
+
+
+def _resolve_dsh_base_url(llm: dict | None) -> str:
+    llm = llm or {}
+    return (
+        llm.get("base_url")
+        or os.environ.get("METACORSI_DSH_BASE_URL")
+        or os.environ.get("FLASHRSI_DSH_BASE_URL")
+        or "https://api.deepseek.com/v1"
+    )
+
+
+def _is_transient_dsh_error(text: str) -> bool:
+    if not text:
+        return False
+    lower = text.lower()
+    return any(
+        marker in lower
+        for marker in (
+            "429",
+            "rate limit",
+            "rate_limit",
+            "too many requests",
+            "overloaded",
+            "service unavailable",
+            "503",
+            "502",
+            "504",
+            "econnreset",
+            "etimedout",
+            "socket hang up",
+            "temporarily unavailable",
+        )
+    )
+
+
 def _validate(config) -> None:
     for field in _FORBIDDEN_RUNTIME_KEYS:
         if config.get(field) is not None:
@@ -112,11 +156,7 @@ def _validate(config) -> None:
     model = llm.get("model_name")
     if not isinstance(model, str) or not model.strip():
         raise ValueError("DeepSeek Harness requires llm.model_name")
-    if not (
-        llm.get("api_key")
-        or os.environ.get("METACORSI_DSH_API_KEY")
-        or os.environ.get("FLASHRSI_DSH_API_KEY")
-    ):
+    if not _resolve_dsh_api_key(llm):
         raise ValueError("DeepSeek Harness requires llm.api_key or METACORSI_DSH_API_KEY")
     if config.get("cli_path") is not None:
         _resolve_dsh_cli(config, required=True)
@@ -438,15 +478,29 @@ _DYNAMIC_SA_POLICIES = {
 class DSHMemoryRuntime:
     """Host-side MetaCoRSI CLS memory and Deep RCA runtime for DeepSeek Harness."""
 
-    def __init__(self, target, task, memory: Path, grounding: dict, evidence: str):
+    def __init__(
+        self,
+        target,
+        task,
+        memory: Path,
+        grounding: dict,
+        evidence: str,
+        *,
+        benchmark: str | None = None,
+    ):
         self.target = target
         self.ltm_policy = grounding.get(
-            "ltm_policy", target.config.get("ltm_policy", "modular_reverse_v23")
+            "ltm_policy", target.config.get("ltm_policy", "split_attractor_v25_lenient")
         )
         self.memory_strategy = grounding.get(
-            "memory_strategy", target.config.get("memory_strategy", "cls_dual_store")
+            "memory_strategy",
+            target.config.get("memory_strategy", "split_attractor_lenient"),
         )
-        self.benchmark = target.config.get("benchmark") or getattr(task, "benchmark", "")
+        self.benchmark = (
+            benchmark
+            or target.config.get("benchmark")
+            or getattr(task, "benchmark", "")
+        )
         self.allow_cross_benchmark = bool(
             target.config.get("allow_cross_benchmark", False)
         )
@@ -754,7 +808,14 @@ class DeepSeekHarness(Agent):
                 )
         return inspected
 
-    async def memory_runtime(self, task, directory: Path, evidence: str):
+    async def memory_runtime(
+        self,
+        task,
+        directory: Path,
+        evidence: str,
+        *,
+        benchmark: str | None = None,
+    ):
         if not self.memory_enabled(directory):
             return None
         if self.project is None:
@@ -765,7 +826,12 @@ class DeepSeekHarness(Agent):
         snap_cfg = _load_snapshot_config(directory)
         mem_cfg = snap_cfg.get("memory") or {}
         ltm_policy = self.config.get(
-            "ltm_policy", mem_cfg.get("ltm_policy", "modular_reverse_v23")
+            "ltm_policy", mem_cfg.get("ltm_policy", "split_attractor_v25_lenient")
+        )
+        resolved_benchmark = (
+            benchmark
+            or self.config.get("benchmark")
+            or getattr(task, "benchmark", "")
         )
         payload = {
             "memory": str(memory),
@@ -773,9 +839,10 @@ class DeepSeekHarness(Agent):
             "question": task.question,
             "ltm_policy": ltm_policy,
             "memory_strategy": self.config.get(
-                "memory_strategy", mem_cfg.get("memory_strategy", "cls_dual_store")
+                "memory_strategy",
+                mem_cfg.get("memory_strategy", "split_attractor_lenient"),
             ),
-            "benchmark": self.config.get("benchmark") or getattr(task, "benchmark", ""),
+            "benchmark": resolved_benchmark,
             "allow_cross_benchmark": bool(self.config.get("allow_cross_benchmark", False)),
             "max_steps": self.config.get("max_turns", 24),
         }
@@ -797,18 +864,16 @@ class DeepSeekHarness(Agent):
                     "evidence": evidence,
                 },
             )
-        return DSHMemoryRuntime(self, task, memory, grounding, evidence)
+        return DSHMemoryRuntime(
+            self, task, memory, grounding, evidence, benchmark=resolved_benchmark
+        )
 
     async def _run(self, prompt: str, working_dir: Path | None = None) -> Trajectory:
         config = self.config
         llm = config.get("llm") or {}
         model = llm.get("model_name")
-        api_key = (
-            llm.get("api_key")
-            or os.environ.get("METACORSI_DSH_API_KEY")
-            or os.environ.get("FLASHRSI_DSH_API_KEY")
-        )
-        base_url = llm.get("base_url") or "https://api.deepseek.com/v1"
+        api_key = _resolve_dsh_api_key(llm)
+        base_url = _resolve_dsh_base_url(llm)
         secrets = sorted(
             set(_secrets(os.environ) + _secrets(config)), key=len, reverse=True
         )
@@ -869,37 +934,57 @@ class DeepSeekHarness(Agent):
                 )
             args.append("-")
 
-            process = await asyncio.create_subprocess_exec(
-                *args,
-                cwd=str(task_dir),
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=child_env,
-            )
-            try:
-                stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                    process.communicate(prompt.encode("utf-8")),
-                    timeout=timeout,
+            retry_delays = (2.0, 5.0, 10.0)
+            stdout = ""
+            stderr = ""
+            returncode = 0
+            final_text = ""
+            session_id = None
+            events: list[dict] = []
+            model_calls: list[dict] = []
+            for transient_attempt in range(len(retry_delays) + 1):
+                process = await asyncio.create_subprocess_exec(
+                    *args,
+                    cwd=str(task_dir),
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env=child_env,
                 )
-            except (asyncio.CancelledError, TimeoutError):
-                if process.returncode is None:
-                    process.terminate()
-                    try:
-                        await asyncio.wait_for(process.communicate(), 5)
-                    except TimeoutError:
-                        process.kill()
-                        await process.communicate()
-                if isinstance(sys.exc_info()[1], asyncio.CancelledError):
-                    raise
-                return Trajectory(
-                    status="error",
-                    error_message=f"DeepSeek Harness timed out after {timeout:g}s",
-                )
+                try:
+                    stdout_bytes, stderr_bytes = await asyncio.wait_for(
+                        process.communicate(prompt.encode("utf-8")),
+                        timeout=timeout,
+                    )
+                except (asyncio.CancelledError, TimeoutError):
+                    if process.returncode is None:
+                        process.terminate()
+                        try:
+                            await asyncio.wait_for(process.communicate(), 5)
+                        except TimeoutError:
+                            process.kill()
+                            await process.communicate()
+                    if isinstance(sys.exc_info()[1], asyncio.CancelledError):
+                        raise
+                    return Trajectory(
+                        status="error",
+                        error_message=f"DeepSeek Harness timed out after {timeout:g}s",
+                    )
 
-            stdout = stdout_bytes.decode("utf-8", errors="replace")
-            stderr = stderr_bytes.decode("utf-8", errors="replace")
-            final_text, session_id, events, model_calls = _parse_dsh_events(stdout)
+                stdout = stdout_bytes.decode("utf-8", errors="replace")
+                stderr = stderr_bytes.decode("utf-8", errors="replace")
+                returncode = int(process.returncode or 0)
+                final_text, session_id, events, model_calls = _parse_dsh_events(stdout)
+                if (
+                    returncode
+                    and not final_text
+                    and transient_attempt < len(retry_delays)
+                    and _is_transient_dsh_error(stderr + "\n" + stdout)
+                ):
+                    await asyncio.sleep(retry_delays[transient_attempt])
+                    continue
+                break
+
             messages = [
                 {"type": "RunInput", "prompt": prompt, "snapshot_id": self.snapshot.id},
                 *events,
@@ -909,14 +994,14 @@ class DeepSeekHarness(Agent):
                 turns=max(1, len(model_calls)),
                 session_id=session_id,
             )
-            if process.returncode and not final_text:
+            if returncode and not final_text:
                 detail = (stderr.strip() or stdout.strip())[-2000:]
                 return Trajectory(
                     status="error",
                     messages=_redact(tuple(messages), secrets),
                     usage=_redact(usage, secrets),
                     error_message=_redact(
-                        f"DeepSeek Harness exited with {process.returncode}: {detail}",
+                        f"DeepSeek Harness exited with {returncode}: {detail}",
                         secrets,
                     ),
                 )
@@ -941,11 +1026,14 @@ __all__ = [
     "DSH",
     "DSHMemoryRuntime",
     "DeepSeekHarness",
+    "_is_transient_dsh_error",
     "_load_snapshot_config",
     "_model_api",
     "_parse_dsh_events",
     "_provider_only_env",
     "_render_snapshot_resources",
+    "_resolve_dsh_api_key",
+    "_resolve_dsh_base_url",
     "_resolve_dsh_cli",
     "_resolve_project",
     "_summarize_usage",

@@ -27,9 +27,13 @@ from flashrsi.integrations._docker_harness import _cleanup
 
 def bind(agent, benchmark=None):
     """Bind full evaluation with a Benchmark, or retain explicit patch collection."""
+    from flashrsi.agents.metacorsi.miniagent import MetaCoRSIMiniAgent
+
+    hosted_miniagent = isinstance(agent, MetaCoRSIMiniAgent)
     agent._check_container()
     agent.snapshot
-    _model_egress._origins(agent.config)
+    if not hosted_miniagent:
+        _model_egress._origins(agent.config)
     cls = type(agent)
     if _agent_class(f"{cls.__module__}:{cls.__qualname__}") is not cls:
         raise ValueError("SWE execution requires an importable Agent class")
@@ -88,8 +92,16 @@ async def _reset(name, base, timeout):
 
 async def _solve(agent, task):
     """The enclosing rollout pins this call's Snapshot and configuration."""
+    from flashrsi.agents.metacorsi.miniagent import MetaCoRSIMiniAgent
+    from flashrsi.integrations._hosted_miniagent import (
+        DockerExecAdapter,
+        HostedShell,
+        run_hosted_miniagent,
+    )
+
     config = copy.deepcopy(agent.config)
-    origins = _model_egress._origins(config)
+    hosted_miniagent = isinstance(agent, MetaCoRSIMiniAgent)
+    origins = None if hosted_miniagent else _model_egress._origins(config)
     options = config.get("swe_bench", {})
     timeout = config.get("timeout", 300)
     setup_timeout = options.get("setup_timeout", 600)
@@ -115,7 +127,8 @@ async def _solve(agent, task):
     with TemporaryDirectory(prefix="flashrsi-swe-") as temporary:
         payload = Path(temporary) / "payload"
         payload.mkdir(mode=0o700)
-        _stage(payload, agent, config, task.question)
+        if not hosted_miniagent:
+            _stage(payload, agent, config, task.question)
         phase = "setup"
         try:
             async with asyncio.timeout(setup_timeout):
@@ -126,6 +139,7 @@ async def _solve(agent, task):
                     name,
                     "--init",
                     "--cap-drop=NET_RAW",
+                    *(("--network=none",) if hosted_miniagent else ()),
                     "--user",
                     "root",
                     "--workdir",
@@ -144,15 +158,18 @@ async def _solve(agent, task):
                         "inspect", "--format", "{{.Image}}", name, timeout=setup_timeout
                     )
                 ).stdout.strip()
-                await _docker("exec", name, "mkdir", "-p", _ROOT, timeout=setup_timeout)
-                # Copy only the adapter, Snapshot and request. Never mount the
-                # host workspace, dataset cache, Docker socket or evaluator.
-                await _docker(
-                    "cp",
-                    str(payload) + os.sep + ".",
-                    f"{name}:{_ROOT}",
-                    timeout=setup_timeout,
-                )
+                if not hosted_miniagent:
+                    await _docker(
+                        "exec", name, "mkdir", "-p", _ROOT, timeout=setup_timeout
+                    )
+                    # Copy only the adapter, Snapshot and request. Never mount the
+                    # host workspace, dataset cache, Docker socket or evaluator.
+                    await _docker(
+                        "cp",
+                        str(payload) + os.sep + ".",
+                        f"{name}:{_ROOT}",
+                        timeout=setup_timeout,
+                    )
                 await _docker(
                     "exec",
                     name,
@@ -165,57 +182,29 @@ async def _solve(agent, task):
                     timeout=setup_timeout,
                 )
                 await _reset(name, task.metadata["base_commit"], setup_timeout)
-                setup = _setup_script()
-                await _docker(
-                    "exec", name, "/bin/sh", "-c", setup, timeout=setup_timeout
-                )
-            phase = "model network setup"
-            async with _model_egress.restricted(
-                _docker, name, cleanup_grace, origins
-            ) as env:
+                if not hosted_miniagent:
+                    setup = _setup_script()
+                    await _docker(
+                        "exec", name, "/bin/sh", "-c", setup, timeout=setup_timeout
+                    )
+            if hosted_miniagent:
                 phase = "execution"
-                # Let the native timeout handler finish its trace before enforcing
-                # the outer deadline; both harnesses also reap their own children.
                 async with asyncio.timeout(timeout + cleanup_grace):
-                    command = shlex.join(
-                        [
-                            f"{_ROOT}/venv/bin/python",
-                            "-I",
-                            "-c",
-                            f"import sys; sys.path.insert(0, {_ROOT + '/package'!r}); "
-                            "import runpy; runpy.run_module('flashrsi.integrations._container', "
-                            "run_name='__main__', alter_sys=True)",
-                            f"{_ROOT}/request.json",
-                            f"{_ROOT}/trajectory.json",
-                        ]
-                    )
-                    result = await _docker(
-                        "exec",
-                        *(arg for k, v in env.items() for arg in ("--env", f"{k}={v}")),
-                        "--workdir",
-                        "/testbed",
+                    exec_env = DockerExecAdapter(
+                        _docker,
                         name,
-                        "/bin/bash",
-                        "-c",
-                        "set -e\nsource /opt/miniconda3/bin/activate testbed\nexec "
-                        + command,
-                        timeout=timeout + cleanup_grace,
-                        check=False,
+                        workdir="/testbed",
+                        shell_prefix="source /opt/miniconda3/bin/activate testbed",
                     )
-                    # Read in-container rather than copying an Agent-controlled
-                    # file/symlink to the host filesystem.
-                    raw = (
-                        await _docker(
-                            "exec",
-                            name,
-                            "cat",
-                            f"{_ROOT}/trajectory.json",
-                            timeout=timeout,
-                        )
-                    ).stdout
-                    values = json.loads(raw)
-                    values.pop("task", None)
-                    trajectory = Trajectory(**values)
+                    shell = HostedShell(exec_env, "/testbed")
+                    trajectory = await run_hosted_miniagent(
+                        agent,
+                        task,
+                        task.question,
+                        shell=shell,
+                        benchmark_name="swe_bench",
+                        force_answer=False,
+                    )
                     trajectory = replace(
                         trajectory,
                         messages=(
@@ -232,12 +221,6 @@ async def _solve(agent, task):
                             ),
                         ),
                     )
-                    if result.returncode and trajectory.status == "finished":
-                        raise RuntimeError(
-                            f"SWE Agent process exited with {result.returncode}: {result.stderr[-4000:]}"
-                        )
-                    # diff against base includes committed, staged and unstaged
-                    # changes. Intent-to-add also includes new nonignored files.
                     await _docker(
                         "exec",
                         name,
@@ -284,6 +267,126 @@ async def _solve(agent, task):
                     trajectory = replace(
                         trajectory, messages=(*trajectory.messages, event)
                     )
+            else:
+                phase = "model network setup"
+                async with _model_egress.restricted(
+                    _docker, name, cleanup_grace, origins
+                ) as env:
+                    phase = "execution"
+                    # Let the native timeout handler finish its trace before enforcing
+                    # the outer deadline; both harnesses also reap their own children.
+                    async with asyncio.timeout(timeout + cleanup_grace):
+                        command = shlex.join(
+                            [
+                                f"{_ROOT}/venv/bin/python",
+                                "-I",
+                                "-c",
+                                f"import sys; sys.path.insert(0, {_ROOT + '/package'!r}); "
+                                "import runpy; runpy.run_module('flashrsi.integrations._container', "
+                                "run_name='__main__', alter_sys=True)",
+                                f"{_ROOT}/request.json",
+                                f"{_ROOT}/trajectory.json",
+                            ]
+                        )
+                        result = await _docker(
+                            "exec",
+                            *(
+                                arg
+                                for k, v in env.items()
+                                for arg in ("--env", f"{k}={v}")
+                            ),
+                            "--workdir",
+                            "/testbed",
+                            name,
+                            "/bin/bash",
+                            "-c",
+                            "set -e\nsource /opt/miniconda3/bin/activate testbed\nexec "
+                            + command,
+                            timeout=timeout + cleanup_grace,
+                            check=False,
+                        )
+                        # Read in-container rather than copying an Agent-controlled
+                        # file/symlink to the host filesystem.
+                        raw = (
+                            await _docker(
+                                "exec",
+                                name,
+                                "cat",
+                                f"{_ROOT}/trajectory.json",
+                                timeout=timeout,
+                            )
+                        ).stdout
+                        values = json.loads(raw)
+                        values.pop("task", None)
+                        trajectory = Trajectory(**values)
+                        trajectory = replace(
+                            trajectory,
+                            messages=(
+                                record,
+                                *(
+                                    item
+                                    for item in trajectory.messages
+                                    if item.get("type")
+                                    not in (
+                                        "RunConfig",
+                                        "SWEBenchPatch",
+                                        "SWEBenchVerifier",
+                                    )
+                                ),
+                            ),
+                        )
+                        if result.returncode and trajectory.status == "finished":
+                            raise RuntimeError(
+                                f"SWE Agent process exited with {result.returncode}: {result.stderr[-4000:]}"
+                            )
+                        # diff against base includes committed, staged and unstaged
+                        # changes. Intent-to-add also includes new nonignored files.
+                        await _docker(
+                            "exec",
+                            name,
+                            "git",
+                            "-C",
+                            "/testbed",
+                            "add",
+                            "-N",
+                            "--",
+                            ".",
+                            timeout=timeout,
+                        )
+                        patch = (
+                            await _docker(
+                                "exec",
+                                name,
+                                "git",
+                                "-c",
+                                "core.quotePath=true",
+                                "-C",
+                                "/testbed",
+                                "diff",
+                                "--no-ext-diff",
+                                "--no-textconv",
+                                "--binary",
+                                "--full-index",
+                                task.metadata["base_commit"],
+                                "--",
+                                ".",
+                                timeout=timeout,
+                            )
+                        ).stdout
+                        if _redact(patch, secrets) != patch:
+                            raise ValueError("SWE patch contains configured credentials")
+                        event = {
+                            "type": "SWEBenchPatch",
+                            "task_id": task.task_id,
+                            "task_checksum": task.metadata["task_checksum"],
+                            "snapshot_id": snapshot.id,
+                            "base_commit": task.metadata["base_commit"],
+                            "image_id": image,
+                            "model_patch": patch,
+                        }
+                        trajectory = replace(
+                            trajectory, messages=(*trajectory.messages, event)
+                        )
         except TimeoutError:
             trajectory = replace(
                 trajectory, status="error", error_message=f"SWE {phase} timed out"

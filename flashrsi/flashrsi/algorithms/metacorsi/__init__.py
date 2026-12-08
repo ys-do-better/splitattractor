@@ -31,14 +31,29 @@ class MetaCoRSI(Algorithm):
     _ranges = {"max_steps": (int, 1)}
 
     def _check(self):
-        if not isinstance(
-            self.target, (MetaCoRSITarget, MetaCoRSIMiniAgent, DeepSeekHarness)
-        ) or not isinstance(self.benchmark, DeepSWE):
-            raise ValueError(
-                "MetaCoRSI requires a MetaCoRSI or DeepSeek Harness Target and benchmark.name: deepswe"
-            )
         if isinstance(self.target, DeepSeekHarness):
             self.target.config["enable_memory"] = True
+            self.target.config.setdefault("benchmark", self.benchmark.name)
+            self.target.config.setdefault("ltm_policy", "split_attractor_v25_lenient")
+            self.target.config.setdefault(
+                "memory_strategy", "split_attractor_lenient"
+            )
+        elif isinstance(self.target, MetaCoRSIMiniAgent):
+            self.target.config.setdefault("benchmark", self.benchmark.name)
+            if not isinstance(self.benchmark, DeepSWE):
+                self.target.config.setdefault(
+                    "ltm_policy", "split_attractor_v25_lenient"
+                )
+                self.target.config.setdefault(
+                    "memory_strategy", "split_attractor_lenient"
+                )
+        elif not isinstance(self.target, MetaCoRSITarget) or not isinstance(
+            self.benchmark, DeepSWE
+        ):
+            raise ValueError(
+                "MetaCoRSI requires a DeepSeek Harness or MetaCoRSI MiniAgent Target, "
+                "or a legacy MetaCoRSI Target with benchmark.name: deepswe"
+            )
         if self.config.evolution_policy not in self._policies:
             raise ValueError("Unsupported native MetaCoRSI evolution policy")
         if not all((self.benchmark.train, self.benchmark.dev, self.benchmark.test)):
@@ -74,7 +89,15 @@ class MetaCoRSI(Algorithm):
                     "episodes": [
                         episode
                         for item in training
-                        if (episode := verified_episode(item, current.id)) is not None
+                        if (
+                            episode := verified_episode(
+                                item,
+                                current.id,
+                                benchmark_name=self.benchmark.name,
+                                primary_metric=self.benchmark.primary_metric,
+                            )
+                        )
+                        is not None
                     ],
                     "policy": self.config.evolution_policy,
                 }

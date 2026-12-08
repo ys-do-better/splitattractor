@@ -26,19 +26,63 @@ from flashrsi.integrations._docker_harness import _cleanup, _run, _setup
 _HERE = Path(__file__).parent
 _IMAGE = "flashrsi-bfcl:6ea57973"
 _CLIENT = f"{_ROOT}/venv/bin/python {_ROOT}/bfcl_client.py"
-_TOOLS = f"""You are in one BFCL multi-turn conversation. Use your native shell tool:
-- Current user turn and available tools: {_CLIENT} current
-- Function docs: {_CLIENT} tools [function_name]
+_HOSTED_CLIENT = f"python3 {_ROOT}/bfcl_client.py"
+
+
+def _tools_prompt(client_cmd: str) -> str:
+    return f"""You are in one BFCL multi-turn conversation. Use your native shell tool:
+- Current user turn and available tools: {client_cmd} current
+- Function docs: {client_cmd} tools [function_name]
 - Execute a JSON list of calls, in order:
-  {_CLIENT} call <<'JSON'
+  {client_cmd} call <<'JSON'
   [{{"name":"function_name","arguments":{{"parameter":"value"}}}}]
   JSON
-- When the current user turn is done: {_CLIENT} finish_turn
+- When the current user turn is done: {client_cmd} finish_turn
 finish_turn returns the next user turn or conversation_complete. Continue within
 this session until conversation_complete, then give your final response.
 Tool responses can contain errors; preserve them as observations. The host grades
 the complete conversation. No grading or environment-reset tool is available.
 """
+
+
+_TOOLS = _tools_prompt(_CLIENT)
+_HOSTED_TOOLS = _tools_prompt(_HOSTED_CLIENT)
+
+
+async def _setup_hosted_bfcl_container(
+    name: str, network: str, config: dict, timeout: float
+) -> None:
+    """Create a lightweight client container with only the stdlib BFCL CLI bridge."""
+    await _docker(
+        "create",
+        "--pull=missing",
+        "--name",
+        name,
+        "--init",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--pids-limit=512",
+        "--memory=1g",
+        "--network",
+        network,
+        "--workdir",
+        "/task",
+        "--entrypoint",
+        "/bin/sh",
+        "--",
+        config.get("container_image", "python:3.12-slim"),
+        "-c",
+        "while :; do sleep 3600; done",
+        timeout=timeout,
+    )
+    await _docker("start", name, timeout=timeout)
+    await _docker("exec", name, "mkdir", "-p", _ROOT, "/task", timeout=timeout)
+    await _docker(
+        "cp",
+        str(_HERE / "_bfcl_client.py"),
+        f"{name}:{_ROOT}/bfcl_client.py",
+        timeout=timeout,
+    )
 
 
 def bind(agent, config):
@@ -183,8 +227,16 @@ def _trace(raw):
 
 
 async def _solve(agent, task, options):
+    from flashrsi.agents.metacorsi.miniagent import MetaCoRSIMiniAgent
+    from flashrsi.integrations._hosted_miniagent import (
+        DockerExecAdapter,
+        HostedShell,
+        run_hosted_miniagent,
+    )
+
     config = copy.deepcopy(agent.config)
     snapshot = agent.snapshot
+    hosted_miniagent = isinstance(agent, MetaCoRSIMiniAgent)
     timeout = config.get("timeout", 300)
     if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("agent.timeout must be a positive finite number")
@@ -213,8 +265,9 @@ async def _solve(agent, task, options):
                 public, trusted = _prepare(task, root, options["max_calls_per_turn"])
                 payload = root / "agent"
                 payload.mkdir(mode=0o700)
-                _stage(payload, agent, config, task.question + "\n\n" + _TOOLS)
-                shutil.copyfile(_HERE / "_bfcl_client.py", payload / "bfcl_client.py")
+                if not hosted_miniagent:
+                    _stage(payload, agent, config, task.question + "\n\n" + _TOOLS)
+                    shutil.copyfile(_HERE / "_bfcl_client.py", payload / "bfcl_client.py")
                 await _docker(
                     "network", "create", "--internal", network, timeout=setup_timeout
                 )
@@ -272,10 +325,29 @@ async def _solve(agent, task, options):
                     str(setup_timeout),
                     timeout=setup_timeout,
                 )
-                await _setup(_docker, harness, network, payload, config, setup_timeout)
+                if hosted_miniagent:
+                    await _setup_hosted_bfcl_container(
+                        harness, network, config, setup_timeout
+                    )
+                else:
+                    await _setup(
+                        _docker, harness, network, payload, config, setup_timeout
+                    )
             phase = "execution"
             async with asyncio.timeout(timeout + grace):
-                trajectory = await _run(_docker, harness, timeout, grace)
+                if hosted_miniagent:
+                    exec_env = DockerExecAdapter(_docker, harness, workdir="/task")
+                    shell = HostedShell(exec_env, "/task")
+                    trajectory = await run_hosted_miniagent(
+                        agent,
+                        task,
+                        task.question + "\n\n" + _HOSTED_TOOLS,
+                        shell=shell,
+                        benchmark_name="bfcl",
+                        force_answer=False,
+                    )
+                else:
+                    trajectory = await _run(_docker, harness, timeout, grace)
                 trajectory = replace(
                     trajectory,
                     messages=(

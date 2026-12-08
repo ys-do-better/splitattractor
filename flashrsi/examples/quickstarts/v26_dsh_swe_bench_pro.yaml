@@ -1,0 +1,38 @@
+# MetaCoRSI V26 + DeepSeek Harness (dsh) + deepseek-v4.1-flash-1017 on SWE-bench Pro V2.
+# Set METACORSI_DSH_API_KEY (and optional METACORSI_DSH_BASE_URL / METACORSI_DSH_EXE) before running.
+run:
+  output_dir: ../../runs/v26-dsh-swe-bench-pro
+benchmark:
+  name: swe_bench_pro
+  # subset: all | hard (51-task hard subset)
+  subset: all
+  # Optional: point to local SWE-bench_Pro-os checkout (v2/ directory).
+  # data_path: ./data/SWE-bench_Pro-os/v2
+  seed: 42
+  split_counts: {train: 4, dev: 2, test: 4}
+agent:
+  name: dsh
+  benchmark: swe_bench_pro
+  enable_memory: true
+  ltm_policy: split_attractor_v25_lenient
+  memory_strategy: split_attractor_lenient
+  # Opt-in cross-benchmark transfer from DeepSWE seed if you pass knowledge_dir:
+  # allow_cross_benchmark: false
+  max_turns: 36
+  max_extension: 6
+  # SWE-bench Pro V2 enforces agent.timeout <= 3000 seconds.
+  timeout: 3000
+  llm:
+    model_name: deepseek-v4.1-flash-1017
+    base_url: https://api.deepseek.com/v1
+    max_tokens: 4096
+    # Supply key via env METACORSI_DSH_API_KEY / FLASHRSI_AGENT_API_KEY or --set agent.llm.api_key=...
+  harbor:
+    setup_timeout: 600
+    cleanup_grace: 30
+algorithm:
+  name: metacorsi
+  max_steps: 2
+  evolution_policy: grounding_feedback
+  worker:
+    type: none

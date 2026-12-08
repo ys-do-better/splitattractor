@@ -16,7 +16,44 @@ from flashrsi.integrations._docker import _docker
 from flashrsi.integrations._docker_harness import _cleanup, _run, _setup
 
 
-def bind(agent):
+def bind(agent, *, benchmark_name: str | None = None):
+    from flashrsi.agents.deepseek_harness import DeepSeekHarness, _resolve_dsh_api_key
+    from flashrsi.agents.metacorsi.miniagent import MetaCoRSIMiniAgent
+    from flashrsi.integrations._hosted_dsh import run_hosted_dsh_text_task
+    from flashrsi.integrations._hosted_miniagent import run_hosted_miniagent
+
+    if isinstance(agent, DeepSeekHarness):
+        if not _resolve_dsh_api_key(agent.config.get("llm")):
+            raise ValueError(
+                "Set agent.llm.api_key or METACORSI_DSH_API_KEY for DeepSeek Harness"
+            )
+
+        async def run_dsh(target, task):
+            if task.env != "supplied_context":
+                raise ValueError("Expected a supplied-context task")
+            return await run_hosted_dsh_text_task(
+                target, task, task.question, benchmark_name=benchmark_name
+            )
+
+        agent._env_runner = run_dsh
+        return
+
+    if isinstance(agent, MetaCoRSIMiniAgent):
+        async def run_mini(target, task):
+            if task.env != "supplied_context":
+                raise ValueError("Expected a supplied-context task")
+            return await run_hosted_miniagent(
+                target,
+                task,
+                task.question,
+                shell=None,
+                benchmark_name=benchmark_name or "",
+                force_answer=True,
+            )
+
+        agent._env_runner = run_mini
+        return
+
     _check(agent)
     _model_egress._origins(agent.config)
     agent._env_runner = _solve
