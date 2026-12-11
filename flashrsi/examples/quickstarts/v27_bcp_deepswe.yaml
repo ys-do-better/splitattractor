@@ -1,0 +1,33 @@
+# MetaCoRSI V27BCP (Balance-Controlled Memory Plasticity) Quickstart for DeepSWE.
+# Supply API keys via environment variables (METACORSI_DSH_API_KEY / FLASHRSI_AGENT_API_KEY)
+# or CLI --set agent.llm.api_key=...; never hardcode secrets in YAML.
+run:
+  output_dir: ../../runs/v27-bcp-deepswe
+benchmark:
+  name: deepswe
+  seed: 42
+  split_counts: {train: 4, dev: 2, test: 4}
+agent:
+  name: dsh
+  benchmark: deepswe
+  enable_memory: true
+  # Cognitive control (V26 Split-Attractor) + Learning control (V27 BCMP full closed loop)
+  ltm_policy: v27_bcp_full
+  memory_strategy: bcp_full
+  max_turns: 24
+  max_extension: 6
+  timeout: 3600
+  llm:
+    model_name: deepseek-v4.1-flash-1017
+    base_url: https://api.deepseek.com/v1
+    max_tokens: 4096
+  harbor:
+    setup_timeout: 600
+    cleanup_grace: 30
+algorithm:
+  name: metacorsi
+  max_steps: 2
+  # Options: bcp_full | bcp_plasticity | bcp_ablate_plain_score | grounding_feedback
+  evolution_policy: bcp_full
+  worker:
+    type: none

@@ -11,6 +11,12 @@ from typing import Iterable, Literal
 from ..io import atomic_json
 from ..rca.evolution import EvolutionDiagnosis, diagnose_verified_outcome
 from ..reflection import reflect_outcome
+from .bcp import (
+    BCPState,
+    apply_bcmp_update,
+    compute_local_credits,
+    run_counterfactual_replay_learning,
+)
 from .domain_profiles import get_domain_profile, normalize_benchmark_name
 from .grounding import (GroundedKnowledgeGraph, abstraction_atom,
                         capability_family)
@@ -554,9 +560,98 @@ def _merge_grounding_history(store_path: Path, store: VersionedKnowledgeStore,
 
 
 EvolutionPolicy = Literal[
-    "standard", "positive_only", "quarantine_negative", "grounding_feedback",
+    "standard",
+    "positive_only",
+    "quarantine_negative",
+    "grounding_feedback",
     "grounding_observation",
+    "bcp_plasticity",
+    "bcp_full",
+    "bcp_ablate_plain_score",
 ]
+
+_BCP_EVOLUTION_POLICIES = {
+    "bcp_plasticity",
+    "bcp_full",
+    "bcp_ablate_plain_score",
+}
+
+
+def _load_existing_ltm_meta(
+    store_path: Path, store: VersionedKnowledgeStore
+) -> tuple[BCPState | None, set[str]]:
+    root = store_path.parent / "ltm"
+    if not (root / "CURRENT.json").exists():
+        return None, {a.atom_id for a in store.active.atoms if a.atom_id.startswith("k7.")}
+    try:
+        existing = IndexedLTM.load(root, expected_version=store.active.version)
+    except (OSError, RuntimeError, ValueError, json.JSONDecodeError):
+        return None, {a.atom_id for a in store.active.atoms if a.atom_id.startswith("k7.")}
+    layers = existing.manifest.get("memory_layers") or {}
+    backbone = set(layers.get("backbone_atom_ids") or ())
+    backbone.update(a.atom_id for a in store.active.atoms if a.atom_id.startswith("k7."))
+    return existing.bcp_state, backbone
+
+
+def _apply_bcp_evolution(
+    *,
+    policy: str,
+    existing_bcp: BCPState | None,
+    backbone_atom_ids: set[str],
+    episodes: tuple[VerifiedEpisode, ...],
+    indexed_preview: IndexedLTM,
+) -> tuple[BCPState, dict]:
+    bcp_policy_name = {
+        "bcp_full": "v27_bcp_full",
+        "bcp_plasticity": "v27_bcp_plasticity",
+        "bcp_ablate_plain_score": "bcp_ablate_plain_score",
+    }[policy]
+    state = (
+        BCPState.from_dict(existing_bcp.to_dict())
+        if existing_bcp is not None
+        else BCPState(policy=bcp_policy_name)
+    )
+    state.policy = bcp_policy_name
+    plain_mode = policy == "bcp_ablate_plain_score"
+    enable_interference = policy == "bcp_full"
+    enable_replay = policy == "bcp_full"
+
+    all_signals = []
+    for ep in episodes:
+        diag = diagnose_episode(ep)
+        signals, replay_entry = compute_local_credits(
+            episode=ep,
+            root_kind=diag.root_kind,
+            abstractions=indexed_preview.abstractions,
+            records=indexed_preview.records,
+            feedback_pathway=state.feedback_pathway,
+            plain_mode=plain_mode,
+        )
+        all_signals.extend(signals)
+        if replay_entry.get("activated_ids") or replay_entry.get("retracted_ids"):
+            state.replay_buffer.append(replay_entry)
+    state.replay_buffer = state.replay_buffer[-64:]
+
+    bcmp_report = apply_bcmp_update(
+        state,
+        all_signals,
+        abstractions=indexed_preview.abstractions,
+        records=indexed_preview.records,
+        backbone_atom_ids=backbone_atom_ids,
+        enable_interference_control=enable_interference,
+        plain_mode=plain_mode,
+    )
+    replay_report = (
+        run_counterfactual_replay_learning(state)
+        if enable_replay
+        else {"executed": False, "reason": f"disabled_for_{policy}"}
+    )
+    return state, {
+        "policy": bcp_policy_name,
+        "bcmp_update": bcmp_report,
+        "counterfactual_replay": replay_report,
+        "summary": state.summary(),
+    }
 
 
 def evolve(store_path: Path, result_roots: Iterable[Path],
@@ -575,10 +670,12 @@ def evolve_from_episodes(store_path: Path, episodes: Iterable[VerifiedEpisode],
         raise RuntimeError("no independently verified DeepSWE episodes found")
     if policy not in {
         "standard", "positive_only", "quarantine_negative", "grounding_feedback",
-        "grounding_observation",
+        "grounding_observation", *_BCP_EVOLUTION_POLICIES,
     }:
         raise ValueError(f"unknown evolution policy: {policy}")
     store = VersionedKnowledgeStore.from_file(store_path)
+    existing_bcp, backbone_atom_ids = _load_existing_ltm_meta(store_path, store)
+    is_bcp_policy = policy in _BCP_EVOLUTION_POLICIES
     if policy == "standard":
         episodes = collected
         candidate_episodes = collected
@@ -598,7 +695,7 @@ def evolve_from_episodes(store_path: Path, episodes: Iterable[VerifiedEpisode],
         store_path.with_name("candidates.json"), candidate_episodes
     )
     quarantined = sum(ep.reward != 1 for ep in collected)
-    grounding_policies = {"grounding_feedback", "grounding_observation"}
+    grounding_policies = {"grounding_feedback", "grounding_observation", *_BCP_EVOLUTION_POLICIES}
     if not episodes and policy not in grounding_policies:
         return {
             "status": "quarantined-no-promotion" if policy == "quarantine_negative" else "no-positive-evidence",
@@ -619,7 +716,18 @@ def evolve_from_episodes(store_path: Path, episodes: Iterable[VerifiedEpisode],
         indexed = IndexedLTM.build(
             atoms=store.active.atoms, version=store.active.version,
             parent=store.active.parent, graph=graph, groundings=grounding_history,
+            bcp_state=existing_bcp,
         )
+        bcp_receipt = None
+        if is_bcp_policy:
+            next_bcp, bcp_receipt = _apply_bcp_evolution(
+                policy=policy,
+                existing_bcp=existing_bcp,
+                backbone_atom_ids=backbone_atom_ids,
+                episodes=collected,
+                indexed_preview=indexed,
+            )
+            indexed.bcp_state = next_bcp
         indexed_path = indexed.commit(store_path.parent / "ltm")
         return {
             "status": "grounding-consolidated-no-promotion", "policy": policy,
@@ -629,6 +737,7 @@ def evolve_from_episodes(store_path: Path, episodes: Iterable[VerifiedEpisode],
             "grounding_graph": str(graph_path), "graph_nodes": len(graph.nodes),
             "indexed_ltm": str(indexed_path), "retention_tasks": len(indexed.anchors),
             "grounding_feedback": len(grounding_history),
+            **({"bcp": bcp_receipt} if bcp_receipt is not None else {}),
         }
     existing = {atom.atom_id for atom in store.active.atoms}
     episode_atoms = tuple((ep, distill_episode(ep)) for ep in episodes)
@@ -687,14 +796,26 @@ def evolve_from_episodes(store_path: Path, episodes: Iterable[VerifiedEpisode],
         indexed = IndexedLTM.build(
             atoms=store.active.atoms, version=store.active.version,
             parent=store.active.parent, graph=graph, groundings=grounding_history,
+            bcp_state=existing_bcp,
         )
+        bcp_receipt = None
+        if is_bcp_policy:
+            next_bcp, bcp_receipt = _apply_bcp_evolution(
+                policy=policy,
+                existing_bcp=existing_bcp,
+                backbone_atom_ids=backbone_atom_ids,
+                episodes=collected,
+                indexed_preview=indexed,
+            )
+            indexed.bcp_state = next_bcp
         indexed_path = indexed.commit(store_path.parent / "ltm")
         return {"status": "consolidated", "policy": policy,
                 "version": store.active.version, "episodes": len(collected), "new_atoms": 0,
                 "candidate_updates": candidate_updates, "path": str(store_path),
                 "quarantined_episodes": quarantined,
                 "grounding_graph": str(graph_path), "graph_nodes": len(graph.nodes),
-                "indexed_ltm": str(indexed_path), "retention_tasks": len(indexed.anchors)}
+                "indexed_ltm": str(indexed_path), "retention_tasks": len(indexed.anchors),
+                **({"bcp": bcp_receipt} if bcp_receipt is not None else {})}
     for atom in new_atoms:
         store.stage(atom)
     evidence = hashlib.sha256("\n".join(
@@ -713,8 +834,18 @@ def evolve_from_episodes(store_path: Path, episodes: Iterable[VerifiedEpisode],
     store.save_active(store_path)
     indexed = IndexedLTM.build(
         atoms=version.atoms, version=version.version, parent=version.parent, graph=graph,
-        groundings=grounding_history,
+        groundings=grounding_history, bcp_state=existing_bcp,
     )
+    bcp_receipt = None
+    if is_bcp_policy:
+        next_bcp, bcp_receipt = _apply_bcp_evolution(
+            policy=policy,
+            existing_bcp=existing_bcp,
+            backbone_atom_ids=backbone_atom_ids,
+            episodes=collected,
+            indexed_preview=indexed,
+        )
+        indexed.bcp_state = next_bcp
     indexed_path = indexed.commit(store_path.parent / "ltm")
     return {"status": "promoted", "policy": policy,
             "version": version.version, "episodes": len(collected),
@@ -723,7 +854,8 @@ def evolve_from_episodes(store_path: Path, episodes: Iterable[VerifiedEpisode],
             "quarantined_episodes": quarantined,
             "path": str(store_path), "grounding_graph": str(graph_path),
             "graph_nodes": len(graph.nodes), "indexed_ltm": str(indexed_path),
-            "retention_tasks": len(indexed.anchors)}
+            "retention_tasks": len(indexed.anchors),
+            **({"bcp": bcp_receipt} if bcp_receipt is not None else {})}
 
 
 def update_candidate_registry(path: Path, episodes: Iterable[VerifiedEpisode]) -> int:

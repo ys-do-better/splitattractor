@@ -260,7 +260,12 @@ class MetaCoRSIBrain:
                                 "nodes": len(self.indexed_ltm.nodes),
                                 "abstractions": len(self.indexed_ltm.abstractions),
                                 "groundings": len(self.indexed_ltm.groundings),
-                                "retention_tasks": len(self.indexed_ltm.anchors)},
+                                "retention_tasks": len(self.indexed_ltm.anchors),
+                                "bcp": (
+                                    self.indexed_ltm.bcp_state.summary()
+                                    if self.indexed_ltm.bcp_state is not None
+                                    else None
+                                )},
                 "split_attractor": self.split_attractor.metrics(),
                 "working_memory": self.working_memory.receipt() if self.working_memory else None,
                 "candidate": self.candidates.receipt(), "monitor": self.monitor.receipt()}

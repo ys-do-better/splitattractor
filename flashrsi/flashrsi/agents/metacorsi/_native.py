@@ -357,7 +357,7 @@ def evolve(data):
             shutil.rmtree(memory / "ltm")
             index.rename(memory / "ltm")
     load_memory(memory)
-    return {
+    payload = {
         key: receipt.get(key)
         for key in (
             "status",
@@ -368,6 +368,9 @@ def evolve(data):
             "candidate_updates",
         )
     }
+    if "bcp" in receipt:
+        payload["bcp"] = receipt["bcp"]
+    return payload
 
 
 def seed_memory(memory):
@@ -465,6 +468,11 @@ def memory_operation(operation, data):
             "atoms": len(index.records),
             "slow": len(stable),
             "fast": len(fast),
+            **(
+                {"bcp": index.bcp_state.summary()}
+                if index.bcp_state is not None
+                else {}
+            ),
         }
     from metacorsi.brain import MetaCoRSIBrain
     from metacorsi.contracts import FailureEvidence

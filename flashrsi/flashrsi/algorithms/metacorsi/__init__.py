@@ -27,26 +27,31 @@ class MetaCoRSI(Algorithm):
         "positive_only",
         "quarantine_negative",
         "grounding_feedback",
+        "bcp_plasticity",
+        "bcp_full",
+        "bcp_ablate_plain_score",
+    }
+    _bcp_policy_defaults = {
+        "bcp_full": ("v27_bcp_full", "bcp_full"),
+        "bcp_plasticity": ("v27_bcp_plasticity", "bcp_plasticity"),
+        "bcp_ablate_plain_score": ("bcp_ablate_plain_score", "bcp_plasticity"),
     }
     _ranges = {"max_steps": (int, 1)}
 
     def _check(self):
+        bcp_defaults = self._bcp_policy_defaults.get(self.config.evolution_policy)
+        default_ltm = bcp_defaults[0] if bcp_defaults else "split_attractor_v25_lenient"
+        default_strategy = bcp_defaults[1] if bcp_defaults else "split_attractor_lenient"
         if isinstance(self.target, DeepSeekHarness):
             self.target.config["enable_memory"] = True
             self.target.config.setdefault("benchmark", self.benchmark.name)
-            self.target.config.setdefault("ltm_policy", "split_attractor_v25_lenient")
-            self.target.config.setdefault(
-                "memory_strategy", "split_attractor_lenient"
-            )
+            self.target.config.setdefault("ltm_policy", default_ltm)
+            self.target.config.setdefault("memory_strategy", default_strategy)
         elif isinstance(self.target, MetaCoRSIMiniAgent):
             self.target.config.setdefault("benchmark", self.benchmark.name)
-            if not isinstance(self.benchmark, DeepSWE):
-                self.target.config.setdefault(
-                    "ltm_policy", "split_attractor_v25_lenient"
-                )
-                self.target.config.setdefault(
-                    "memory_strategy", "split_attractor_lenient"
-                )
+            if bcp_defaults or not isinstance(self.benchmark, DeepSWE):
+                self.target.config.setdefault("ltm_policy", default_ltm)
+                self.target.config.setdefault("memory_strategy", default_strategy)
         elif not isinstance(self.target, MetaCoRSITarget) or not isinstance(
             self.benchmark, DeepSWE
         ):

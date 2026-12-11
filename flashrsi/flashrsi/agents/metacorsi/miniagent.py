@@ -33,6 +33,9 @@ _DYNAMIC_SA_POLICIES = {
     "v25_ablate_no_diag_gate",
     "v25_ablate_no_prefilter",
     "v25_ablate_no_downweight",
+    "v27_bcp_plasticity",
+    "v27_bcp_full",
+    "bcp_ablate_plain_score",
 }
 
 _GENERIC_DIAGNOSTIC_SIGNAL = re.compile(

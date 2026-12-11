@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from ..io import atomic_json
+from .bcp import BCPState
 from .domain_profiles import (
     DomainProfile,
     extract_error_signature,
@@ -67,6 +68,8 @@ _MEMORY_STRATEGIES = {
     "event_segmentation",
     "split_attractor",
     "split_attractor_lenient",
+    "bcp_plasticity",
+    "bcp_full",
     "sleep_consolidation",
     "predictive_coding",
     "engram_ensemble",
@@ -88,13 +91,20 @@ _V25_POLICIES = {
     "v25_ablate_no_downweight",
 }
 
+_V27_BCP_POLICIES = {
+    "v27_bcp_plasticity",
+    "v27_bcp_full",
+    "bcp_ablate_plain_score",
+}
+
 _SPLIT_ATTRACTOR_RUNTIME_POLICIES = {
     "split_attractor_v24",
     "naive_latch_v24",
     *_V25_POLICIES,
+    *_V27_BCP_POLICIES,
 }
 
-_V24_V25_POLICIES = _V24_POLICIES | _V25_POLICIES
+_V24_V25_POLICIES = _V24_POLICIES | _V25_POLICIES | _V27_BCP_POLICIES
 
 
 def split_attractor_policy_flags(policy: str) -> dict[str, Any]:
@@ -144,6 +154,45 @@ def split_attractor_policy_flags(policy: str) -> dict[str, Any]:
             "local_only": False,
             "use_v25_scoring": True,
         }
+    if policy == "v27_bcp_full":
+        return {
+            "mode": "lenient",
+            "use_diag_gate": True,
+            "use_prefilter": True,
+            "use_downweight": True,
+            "local_only": False,
+            "use_v25_scoring": True,
+            "use_bcp": True,
+            "bcp_replay": True,
+            "bcp_interference": True,
+            "bcp_plain_ablation": False,
+        }
+    if policy == "v27_bcp_plasticity":
+        return {
+            "mode": "lenient",
+            "use_diag_gate": True,
+            "use_prefilter": True,
+            "use_downweight": True,
+            "local_only": False,
+            "use_v25_scoring": True,
+            "use_bcp": True,
+            "bcp_replay": False,
+            "bcp_interference": False,
+            "bcp_plain_ablation": False,
+        }
+    if policy == "bcp_ablate_plain_score":
+        return {
+            "mode": "lenient",
+            "use_diag_gate": True,
+            "use_prefilter": True,
+            "use_downweight": True,
+            "local_only": False,
+            "use_v25_scoring": True,
+            "use_bcp": True,
+            "bcp_replay": False,
+            "bcp_interference": False,
+            "bcp_plain_ablation": True,
+        }
     if policy == "split_attractor_v25_lenient":
         return {
             "mode": "lenient",
@@ -152,6 +201,10 @@ def split_attractor_policy_flags(policy: str) -> dict[str, Any]:
             "use_downweight": True,
             "local_only": False,
             "use_v25_scoring": True,
+            "use_bcp": False,
+            "bcp_replay": False,
+            "bcp_interference": False,
+            "bcp_plain_ablation": False,
         }
     return {
         "mode": "sa",
@@ -160,6 +213,10 @@ def split_attractor_policy_flags(policy: str) -> dict[str, Any]:
         "use_downweight": False,
         "local_only": False,
         "use_v25_scoring": False,
+        "use_bcp": False,
+        "bcp_replay": False,
+        "bcp_interference": False,
+        "bcp_plain_ablation": False,
     }
 
 _DIAGNOSTIC_FAILURE_TRACE = re.compile(
@@ -249,7 +306,7 @@ def _strategy_score(strategy: str, *, capability: float, causal: float,
     elif strategy == "event_segmentation":
         # Prediction-error boundaries (causal locus) dominate whole-episode similarity.
         score = .20 * capability + .38 * causal + .22 * trigger + .08 * source + .07 * feedback + .05 * specificity
-    elif strategy in {"split_attractor", "split_attractor_lenient"}:
+    elif strategy in {"split_attractor", "split_attractor_lenient", "bcp_plasticity", "bcp_full"}:
         # Balance live causal/trigger resonance with slow verification reliability.
         score = .26 * capability + .30 * causal + .22 * trigger + .08 * source + .09 * feedback + .05 * specificity
     else:  # v23_modular
@@ -473,7 +530,8 @@ class IndexedLTM:
                  anchors: dict[str, tuple[str, ...]],
                  abstractions: dict[str, AbstractKnowledge] | None = None,
                  groundings: tuple[GroundingRecord, ...] = (),
-                 manifest: dict[str, Any] | None = None) -> None:
+                 manifest: dict[str, Any] | None = None,
+                 bcp_state: BCPState | None = None) -> None:
         self.version = version
         self.records = records
         self.indexes = indexes
@@ -483,11 +541,13 @@ class IndexedLTM:
         self.abstractions = abstractions or {}
         self.groundings = groundings
         self.manifest = manifest or {}
+        self.bcp_state = bcp_state
 
     @classmethod
     def build(cls, *, atoms: tuple[KnowledgeAtom, ...], version: int,
               parent: int | None, graph: GroundedKnowledgeGraph,
-              groundings: tuple[GroundingRecord, ...] = ()) -> "IndexedLTM":
+              groundings: tuple[GroundingRecord, ...] = (),
+              bcp_state: BCPState | None = None) -> "IndexedLTM":
         records: dict[str, AtomRecord] = {}
         mutable_indexes: dict[str, dict[str, set[str]]] = {
             name: {} for name in ("task", "repository", "capability", "failure_mode", "causal_locus")
@@ -538,7 +598,7 @@ class IndexedLTM:
         }
         return cls(version=version, records=records, indexes=indexes, nodes=nodes,
                    edges=edges, anchors=anchors, abstractions=abstractions,
-                   groundings=groundings, manifest=manifest)
+                   groundings=groundings, manifest=manifest, bcp_state=bcp_state)
 
     @staticmethod
     def _consolidate_grounding_evidence(
@@ -812,7 +872,7 @@ class IndexedLTM:
                 "manifest_sha256": _sha256(path / "manifest.json"),
             })
 
-        snapshot_material = json.dumps({
+        snapshot_payload: dict[str, Any] = {
             "version": self.version,
             "atoms": sorted(self.records),
             "abstractions": {
@@ -820,7 +880,10 @@ class IndexedLTM:
             },
             "groundings": [item.json() for item in self.groundings],
             "anchors": self.anchors,
-        }, ensure_ascii=False, sort_keys=True)
+        }
+        if self.bcp_state is not None:
+            snapshot_payload["bcp_state"] = self.bcp_state.to_dict()
+        snapshot_material = json.dumps(snapshot_payload, ensure_ascii=False, sort_keys=True)
         snapshot_digest = hashlib.sha256(snapshot_material.encode()).hexdigest()
         version_dir = root / "versions" / f"v{self.version}"
         if version_dir.exists():
@@ -855,6 +918,9 @@ class IndexedLTM:
         files = [staging / "atoms.jsonl", staging / "nodes.json",
                  staging / "edges.jsonl", staging / "abstractions.json",
                  staging / "groundings.jsonl", staging / "retention_anchors.json"]
+        if self.bcp_state is not None:
+            atomic_json(staging / "bcp_state.json", self.bcp_state.to_dict())
+            files.append(staging / "bcp_state.json")
         files.extend(index_dir / f"{axis}.json" for axis in self.indexes)
         manifest = dict(self.manifest)
         manifest.update({
@@ -946,9 +1012,15 @@ class IndexedLTM:
         anchors = {key: tuple(ids) for key, ids in json.loads(
             (version_dir / "retention_anchors.json").read_text(encoding="utf-8")
         ).items()}
+        bcp_path = version_dir / "bcp_state.json"
+        bcp_state = (
+            BCPState.from_dict(json.loads(bcp_path.read_text(encoding="utf-8")))
+            if bcp_path.exists()
+            else None
+        )
         return cls(version=version, records=records, indexes=indexes, nodes=nodes,
                    edges=edges, anchors=anchors, abstractions=abstractions,
-                   groundings=groundings, manifest=manifest)
+                   groundings=groundings, manifest=manifest, bcp_state=bcp_state)
 
     def _matching_task_key(self, task_id: str) -> str:
         return next((key for key in self.indexes["task"] if task_matches(key, task_id)), "")
@@ -1312,6 +1384,8 @@ class IndexedLTM:
         use_diag_gate = bool(flags["use_diag_gate"])
         use_downweight = bool(flags["use_downweight"])
         local_only = bool(flags["local_only"])
+        use_bcp = bool(flags.get("use_bcp", False)) and self.bcp_state is not None
+        use_bcp_interference = bool(flags.get("bcp_interference", False)) and use_bcp
 
         active_benchmark = infer_benchmark_name(task_id, benchmark)
         profile = get_domain_profile(active_benchmark)
@@ -1509,6 +1583,8 @@ class IndexedLTM:
                 (retracted >= 2 and verified == 0)
                 or (effective_neg >= 3.0 and effective_pos < 0.5)
             )
+            if use_bcp and self.bcp_state is not None and self.bcp_state.is_quarantined(abstract.abstract_id):
+                is_dormant = True
             if use_v25 and is_dormant:
                 # Non-destructive runtime dormant view: keep immutable atoms intact
                 # in LTM for audit/reproducibility, while suppressing repeatedly
@@ -1567,6 +1643,10 @@ class IndexedLTM:
                 if use_v25
                 else _GENERIC_SHELL_STOP_TAGS
             )
+            if use_bcp_interference and self.bcp_state is not None:
+                suppressed = self.bcp_state.suppressed_triggers_for(abstract.abstract_id)
+                if suppressed:
+                    stop_tags = stop_tags | set(suppressed)
             effective_triggers = tuple(
                 t for t in abstract.trigger_tags if t not in stop_tags
             )
@@ -1843,6 +1923,23 @@ class IndexedLTM:
             if not chosen:
                 chosen = source_records[:2]
             selected_source_atoms = tuple(record.atom.atom_id for record in chosen)
+            bcp_weight = 1.0
+            bcp_balance_error = 0.0
+            bcp_action = "HOLD"
+            if use_bcp and self.bcp_state is not None:
+                schema_unit = self.bcp_state.units.get(abstract.abstract_id)
+                schema_w = schema_unit.plasticity_weight if schema_unit is not None else 1.0
+                if schema_unit is not None:
+                    bcp_balance_error = schema_unit.balance_error
+                    bcp_action = schema_unit.last_action
+                atom_weights = [
+                    self.bcp_state.unit_weight(aid, 1.0) for aid in selected_source_atoms
+                ]
+                atom_w = (sum(atom_weights) / len(atom_weights)) if atom_weights else 1.0
+                bcp_weight = 0.70 * schema_w + 0.30 * atom_w
+                # Continuous BCMP modulation of candidate evidence strength while
+                # preserving V25/V26 diagnostic gate strictness (condition_matched).
+                u_score = min(1.0, max(0.0, u_score * (0.35 + 0.65 * bcp_weight)))
             if use_downweight:
                 episode_roles = "; ".join(
                     (
@@ -1880,10 +1977,17 @@ class IndexedLTM:
                 )
                 residual_weight = min(
                     base_residual,
-                    base_residual * (0.25 + 0.75 * source_match_score) * credit_scale,
+                    base_residual
+                    * (0.25 + 0.75 * source_match_score)
+                    * credit_scale
+                    * (bcp_weight if use_bcp else 1.0),
                 )
                 local_weight = 1.0 - residual_weight
-                strategy_label = "split_attractor_lenient"
+                strategy_label = (
+                    "bcp_full"
+                    if (use_bcp and flags.get("bcp_replay"))
+                    else ("bcp_plasticity" if use_bcp else "split_attractor_lenient")
+                )
                 authority_label = "DIAGNOSTIC_HYPOTHESIS"
                 materialization_protocol: tuple[str, ...] = ()
             else:
@@ -1947,6 +2051,15 @@ class IndexedLTM:
                 "abstract_residual_weight": f"{residual_weight:.3f}",
                 "grounded_atom_ids": ",".join(selected_source_atoms),
                 "condition_matched": "true" if condition_matched else "false",
+                **(
+                    {
+                        "bcp_weight": f"{bcp_weight:.3f}",
+                        "bcp_balance_error": f"{bcp_balance_error:.3f}",
+                        "bcp_action": bcp_action,
+                    }
+                    if use_bcp
+                    else {}
+                ),
             }
             scope_guard = tuple(
                 item.format(**bindings)[:240] for item in abstract.safety_boundary[:2]
@@ -2007,6 +2120,11 @@ class IndexedLTM:
             "candidate_count": len(signals),
             "dormant_skipped_count": len(dormant_abstract_ids),
             "dormant_abstract_ids": dormant_abstract_ids,
+            **(
+                {"bcp_enabled": True, "bcp_summary": self.bcp_state.summary()}
+                if use_bcp and self.bcp_state is not None
+                else {}
+            ),
         }
         return bundle, tuple(signals), pfg_summary
 
@@ -2714,7 +2832,7 @@ def render_grounded_application(bundle: RetrievalBundle,
                 f"  scope_guard={list(record.scope_guard)}",
                 f"  verify={list(record.verification_plan)}",
             ))
-        elif policy in _V25_POLICIES and split_attractor_policy_flags(policy)["use_downweight"]:
+        elif policy in (_V25_POLICIES | _V27_BCP_POLICIES) and split_attractor_policy_flags(policy)["use_downweight"]:
             lines.extend((
                 f"- SPLIT-ATTRACTOR V25-LENIENT DIAGNOSTIC PRIOR {record.grounding_id}: strategy={record.bindings.get('memory_strategy')}; module={record.bindings.get('module')}; abstract={record.abstract_id}",
                 f"  mixture=local_episode:{record.bindings.get('local_episode_weight')} + diagnostic_prior:{record.bindings.get('abstract_residual_weight')} (downweighted)",
@@ -2791,7 +2909,7 @@ def render_split_attractor_directive(
     flags = split_attractor_policy_flags(policy)
     is_v25_lenient = (
         bool(flags["use_downweight"])
-        if policy in _V25_POLICIES
+        if policy in (_V25_POLICIES | _V27_BCP_POLICIES)
         else getattr(step_result, "mode", None) == "lenient"
     )
     if step_result.transition == "reinhibitory_erase":
